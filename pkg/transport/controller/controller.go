@@ -51,8 +51,13 @@ type TransportCtrl struct {
 	mutex          sync.Mutex
 	// inManager is used to check if the controller is in the manager.
 	// if it's true, then the controller is in the manager, otherwise it's in the agent.
-	inManager       bool
-	disableConsumer bool
+	inManager              bool
+	disableConsumer        bool
+	consumerNeedsReconnect bool
+	// kafkaUpdatePending records a kafka credential update whose consumer reconcile failed, so the
+	// producer reconcile and transport callback still run on the retry, where ReconcileKafkaCredential
+	// reports no change because the new credential is already stored in transportConfig.
+	kafkaUpdatePending bool
 }
 
 type TransportClient struct {
@@ -130,18 +135,27 @@ func (c *TransportCtrl) Reconcile(ctx context.Context, request ctrl.Request) (ct
 		if err != nil {
 			return ctrl.Result{}, err
 		}
+		updated = updated || c.kafkaUpdatePending
 
-		if updated || c.transportClient.consumer == nil {
-			// reconcile consumer when credential is updated or consumer needs reinitialization
+		if updated || c.transportClient.consumer == nil || c.consumerNeedsReconnect {
+			// reconcile consumer when credential is updated or consumer needs initialization/reconnection
 			if !c.disableConsumer {
 				if err := c.ReconcileConsumer(ctx); err != nil {
 					log.Warnf("consumer error: %v", err)
+					// keep retrying the consumer, and keep the pending update for the producer and callback
+					c.consumerNeedsReconnect = true
+					c.kafkaUpdatePending = updated
 					return ctrl.Result{Requeue: true, RequeueAfter: 5 * time.Second}, nil
 				}
+				c.consumerNeedsReconnect = false
 			}
-			if err := c.ReconcileProducer(); err != nil {
-				return ctrl.Result{}, err
+			if updated || c.transportClient.producer == nil {
+				if err := c.ReconcileProducer(); err != nil {
+					c.kafkaUpdatePending = updated
+					return ctrl.Result{}, err
+				}
 			}
+			c.kafkaUpdatePending = false
 		}
 	}
 
@@ -217,8 +231,19 @@ func (c *TransportCtrl) ReconcileConsumer(ctx context.Context) error {
 	}
 
 	consumerGroupID := c.transportConfig.KafkaCredential.ConsumerGroupID
-	// create/update the consumer with the kafka transport
+	// create/update the consumer with the kafka transport.
+	// Keep the initial GenericConsumer instance (and its EventChan) alive across reconnects
+	// so downstream dispatchers wired once in transportCallback keep receiving events.
 	if c.transportClient.consumer == nil {
+		options = append(options, consumer.WithOnStop(func() {
+			c.mutex.Lock()
+			c.consumerNeedsReconnect = true
+			c.mutex.Unlock()
+			log.Infof("consumer stopped unexpectedly, requeue to reconnect: %s", consumerGroupID)
+			if c.workqueue != nil {
+				c.workqueue.AddAfter(ctrl.Request{}, 10*time.Second)
+			}
+		}))
 		receiver, err := consumer.NewGenericConsumer(c.transportConfig, c.consumerTopics, options...)
 		if err != nil {
 			return fmt.Errorf("failed to create the consumer: %w", err)
@@ -229,12 +254,6 @@ func (c *TransportCtrl) ReconcileConsumer(ctx context.Context) error {
 			if err = receiver.Start(ctx); err != nil {
 				log.Warnf("consumer(%s) stopped with error: %v", consumerGroupID, err)
 			}
-			// clear consumer reference so next reconcile will recreate it
-			c.mutex.Lock()
-			c.transportClient.consumer = nil
-			c.mutex.Unlock()
-			log.Infof("consumer stopped, requeue to reinitialize consumer: %s", consumerGroupID)
-			c.workqueue.AddAfter(ctrl.Request{}, 10*time.Second)
 		}()
 	} else {
 		err := c.transportClient.consumer.Reconnect(ctx, c.transportConfig, c.consumerTopics)

@@ -174,6 +174,144 @@ func TestGenericConsumerReconnectsMigrationReceiver(t *testing.T) {
 	}
 }
 
+func TestGenericConsumerOnStopLifecycle(t *testing.T) {
+	t.Run("intentional reconnect does not trigger onStop and keeps EventChan working", func(t *testing.T) {
+		transportConfig := &transport.TransportInternalConfig{
+			TransportType: string(transport.Chan),
+			KafkaCredential: &transport.KafkaConfig{
+				StatusTopic:     "gh-status",
+				ConsumerGroupID: "test-group",
+			},
+		}
+		onStopCalled := make(chan struct{}, 2)
+		gc, err := NewGenericConsumer(
+			transportConfig,
+			[]string{"gh-status"},
+			WithOnStop(func() { onStopCalled <- struct{}{} }),
+		)
+		assert.NoError(t, err)
+		initialChan := gc.EventChan()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		firstExited := make(chan struct{})
+		go func() {
+			_ = gc.Start(ctx)
+			close(firstExited)
+		}()
+
+		// Give the initial Start goroutine time to register its cancel func.
+		assert.Eventually(t, func() bool {
+			gc.mutex.Lock()
+			defer gc.mutex.Unlock()
+			return gc.consumerCancel != nil
+		}, time.Second, 10*time.Millisecond)
+
+		// Reconnect supersedes generation 0; generation 0's exit must NOT invoke onStop.
+		assert.NoError(t, gc.Reconnect(ctx, transportConfig, []string{"gh-status"}))
+		select {
+		case <-firstExited:
+		case <-time.After(time.Second):
+			t.Fatal("previous generation did not exit on reconnect")
+		}
+
+		select {
+		case <-onStopCalled:
+			t.Fatal("onStop must not be called for intentional Reconnect")
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		// Events after reconnect must still arrive on the exact same EventChan.
+		assert.Equal(t, initialChan, gc.EventChan())
+		prod, err := producer.NewGenericProducer(transportConfig, "gh-status", nil)
+		assert.NoError(t, err)
+		evt := cloudevents.NewEvent()
+		evt.SetType("status.after.reconnect")
+		evt.SetSource("hub1")
+		assert.NoError(t, prod.SendEvent(ctx, evt))
+
+		select {
+		case received := <-initialChan:
+			assert.Equal(t, "status.after.reconnect", received.Type())
+		case <-time.After(time.Second):
+			t.Fatal("event did not arrive on original EventChan after reconnect")
+		}
+	})
+
+	t.Run("unexpected receiver exit triggers onStop", func(t *testing.T) {
+		onStopCalled := make(chan struct{}, 1)
+		receiver := &failingCloudEventsClient{started: make(chan struct{}, 1)}
+		gc := &GenericConsumer{
+			eventChan: make(chan *cloudevents.Event),
+			assembler: newMessageAssembler(),
+			client:    receiver,
+			onStop:    func() { onStopCalled <- struct{}{} },
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		err := gc.Start(ctx)
+		assert.Error(t, err)
+		select {
+		case <-onStopCalled:
+		case <-time.After(time.Second):
+			t.Fatal("expected onStop to be called on unexpected receiver error")
+		}
+	})
+
+	t.Run("parent context cancellation does not trigger onStop", func(t *testing.T) {
+		onStopCalled := make(chan struct{}, 1)
+		receiver := &failingCloudEventsClient{started: make(chan struct{}, 1)}
+		gc := &GenericConsumer{
+			eventChan: make(chan *cloudevents.Event),
+			assembler: newMessageAssembler(),
+			client:    receiver,
+			onStop:    func() { onStopCalled <- struct{}{} },
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_ = gc.Start(ctx)
+		select {
+		case <-onStopCalled:
+			t.Fatal("onStop must not be called when parent context is cancelled")
+		case <-time.After(50 * time.Millisecond):
+		}
+	})
+
+	t.Run("delayed initial Start after Reconnect is a no-op", func(t *testing.T) {
+		onStopCalled := make(chan struct{}, 1)
+		receiver := &failingCloudEventsClient{started: make(chan struct{}, 2)}
+		runCtx, existingCancel := context.WithCancel(context.Background())
+		t.Cleanup(existingCancel)
+		gc := &GenericConsumer{
+			eventChan:      make(chan *cloudevents.Event),
+			assembler:      newMessageAssembler(),
+			client:         receiver,
+			consumerCtx:    runCtx,
+			consumerCancel: existingCancel,
+			generation:     1,
+			onStop:         func() { onStopCalled <- struct{}{} },
+		}
+
+		assert.NoError(t, gc.Start(context.Background()))
+		select {
+		case <-receiver.started:
+			t.Fatal("delayed Start must not launch a second receiver once Reconnect has installed one")
+		default:
+		}
+		select {
+		case <-onStopCalled:
+			t.Fatal("skipped Start must not invoke onStop")
+		default:
+		}
+		assert.NoError(t, runCtx.Err(), "skipped Start must not cancel or replace the existing run")
+	})
+}
+
 type failingCloudEventsClient struct {
 	started chan struct{}
 }
