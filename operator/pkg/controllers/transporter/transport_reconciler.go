@@ -37,7 +37,6 @@ var (
 	log                 = logger.DefaultZapLogger()
 	isResourceRemoved   = true
 	transportReconciler *TransportReconciler
-	updateConn          bool
 )
 
 type TransportReconciler struct {
@@ -138,7 +137,10 @@ func (r *TransportReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		config.SetTransporterConn(nil)
 		return ctrl.Result{}, nil
 	}
-	var reconcileErr error
+	var (
+		reconcileErr error
+		updateConn   bool
+	)
 	defer func() {
 		if !config.IsBYOKafka() {
 			return
@@ -200,6 +202,17 @@ func (r *TransportReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			return ctrl.Result{}, err
 		}
 		updateConn = config.SetTransporterConn(conn)
+		// Per-hub BYO transport secrets do not change the shared connection cached above,
+		// so trigger managed-hub addons and refresh MGH status when a per-hub secret in
+		// the MGH namespace is created, updated, or deleted.
+		if req.Namespace == mgh.Namespace && constants.ClusterNameFromGHTransportSecret(req.Name) != "" {
+			updateConn = true
+			if addonManager := config.GetAddonManager(); addonManager != nil {
+				if err := operatorutils.TriggerManagedHubAddons(ctx, r.GetClient(), addonManager); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+		}
 	}
 	return ctrl.Result{}, nil
 }
