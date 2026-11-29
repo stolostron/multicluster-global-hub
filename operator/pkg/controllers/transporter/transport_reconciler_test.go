@@ -8,13 +8,17 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
+	"open-cluster-management.io/addon-framework/pkg/addonmanager"
+	clusterv1 "open-cluster-management.io/api/cluster/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -27,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	migrationv1alpha1 "github.com/stolostron/multicluster-global-hub/operator/api/migration/v1alpha1"
+	"github.com/stolostron/multicluster-global-hub/operator/api/operator/v1alpha4"
 	"github.com/stolostron/multicluster-global-hub/operator/pkg/config"
 	"github.com/stolostron/multicluster-global-hub/operator/pkg/controllers/transporter/protocol"
 	"github.com/stolostron/multicluster-global-hub/pkg/constants"
@@ -366,4 +371,140 @@ func TestAMigrationACLReconcilerSetupSuccess(t *testing.T) {
 	if !migrationACLControllerStarted {
 		t.Fatal("expected migration ACL controller to be marked started")
 	}
+}
+
+type recordingAddonManager struct {
+	addonmanager.AddonManager
+	triggered []string
+}
+
+func (r *recordingAddonManager) Trigger(clusterName, addonName string) {
+	r.triggered = append(r.triggered, clusterName+"/"+addonName)
+}
+
+func TestReconcileBYOPerHubSecretTriggersAddons(t *testing.T) {
+	ns := utils.GetDefaultNamespace()
+	prevMGH := config.GetMGHNamespacedName()
+	prevAddonMgr := config.GetAddonManager()
+	prevTrans := config.GetTransporter()
+	prevConn := config.GetTransporterConn()
+	t.Cleanup(func() {
+		config.SetMGHNamespacedName(prevMGH)
+		config.SetAddonManager(prevAddonMgr)
+		config.SetTransporter(prevTrans)
+		config.SetTransporterConn(prevConn)
+	})
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, v1alpha4.AddToScheme(scheme))
+	require.NoError(t, clusterv1.AddToScheme(scheme))
+
+	mgh := &v1alpha4.MulticlusterGlobalHub{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "multiclusterglobalhub",
+			Namespace: ns,
+		},
+		Spec: v1alpha4.MulticlusterGlobalHubSpec{
+			DataLayerSpec: v1alpha4.DataLayerSpec{
+				Kafka: v1alpha4.KafkaSpec{
+					KafkaTopics: v1alpha4.KafkaTopics{
+						SpecTopic:   "byo-spec",
+						StatusTopic: "byo-status",
+					},
+				},
+			},
+		},
+	}
+	sharedSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      constants.GHTransportSecretName,
+			Namespace: ns,
+		},
+		Data: map[string][]byte{
+			"bootstrap_server": []byte("kafka.example.com:9093"),
+			"ca.crt":           []byte("ca-cert"),
+			"client.crt":       []byte("shared-client-cert"),
+			"client.key":       []byte("shared-client-key"),
+		},
+	}
+	managedHub := &clusterv1.ManagedCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "hub1",
+			Labels: map[string]string{
+				"vendor": "OpenShift",
+			},
+		},
+	}
+	localCluster := &clusterv1.ManagedCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: constants.LocalClusterName,
+			Labels: map[string]string{
+				"vendor":                   "OpenShift",
+				constants.LocalClusterName: "true",
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(mgh).
+		WithObjects(mgh, sharedSecret, managedHub, localCluster).
+		Build()
+
+	config.SetMGHNamespacedName(types.NamespacedName{Namespace: ns, Name: mgh.Name})
+	config.SetTransporterConn(nil)
+	recorder := &recordingAddonManager{}
+	config.SetAddonManager(recorder)
+
+	reconciler := NewTransportReconciler(&migrationACLSetupFailManager{
+		client: fakeClient,
+		scheme: scheme,
+	})
+
+	// Initial MGH reconcile populates the cached shared connection without triggering addons directly.
+	_, err := reconciler.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: ns, Name: mgh.Name},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, recorder.triggered)
+
+	before := &v1alpha4.MulticlusterGlobalHub{}
+	require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: mgh.Name}, before))
+	rvAfterInit := before.ResourceVersion
+
+	// Reconciling MGH again with unchanged shared secret must not trigger addons or rewrite MGH status.
+	_, err = reconciler.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: ns, Name: mgh.Name},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, recorder.triggered)
+	afterNoop := &v1alpha4.MulticlusterGlobalHub{}
+	require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: mgh.Name}, afterNoop))
+	assert.Equal(t, rvAfterInit, afterNoop.ResourceVersion, "unchanged MGH reconcile must not rewrite status")
+
+	// Per-hub BYO secret event in another namespace must be ignored.
+	_, err = reconciler.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{
+			Namespace: "other-namespace",
+			Name:      constants.GHTransportSecretNameForCluster("hub1"),
+		},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, recorder.triggered)
+
+	// Per-hub BYO secret event (create/update/delete) in the MGH namespace must trigger managed-hub addons
+	// and refresh MGH status even though the shared secret is unchanged.
+	_, err = reconciler.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{
+			Namespace: ns,
+			Name:      constants.GHTransportSecretNameForCluster("hub1"),
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"hub1/" + constants.GHClusterManagementAddonName}, recorder.triggered)
+
+	afterPerHub := &v1alpha4.MulticlusterGlobalHub{}
+	require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: mgh.Name}, afterPerHub))
+	assert.NotEqual(t, rvAfterInit, afterPerHub.ResourceVersion, "per-hub secret reconcile should refresh MGH status")
 }
