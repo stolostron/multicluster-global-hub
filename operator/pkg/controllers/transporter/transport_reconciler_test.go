@@ -10,6 +10,7 @@ import (
 	kafkav1beta2 "github.com/RedHatInsights/strimzi-client-go/apis/kafka.strimzi.io/v1beta2"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -18,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
+	"open-cluster-management.io/addon-framework/pkg/addonmanager"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -546,3 +548,458 @@ func (n *noopTransporter) GetConnCredential(clusterName string) (*transport.Kafk
 }
 func (n *noopTransporter) EnsureKafka() (bool, error)     { return false, nil }
 func (n *noopTransporter) Prune(clusterName string) error { return nil }
+
+type triggerCall struct {
+	clusterName string
+	addonName   string
+}
+
+type fakeAddonManager struct {
+	addonmanager.AddonManager
+	triggers []triggerCall
+}
+
+func (f *fakeAddonManager) Trigger(clusterName, addonName string) {
+	f.triggers = append(f.triggers, triggerCall{
+		clusterName: clusterName,
+		addonName:   addonName,
+	})
+}
+
+func newBYOKafkaStatus(initialTransition metav1.Time) v1alpha4.StatusCondition {
+	return v1alpha4.StatusCondition{
+		Kind:               "TransportConnection",
+		Name:               config.COMPONENTS_KAFKA_NAME,
+		Type:               config.COMPONENTS_AVAILABLE,
+		Status:             config.CONDITION_STATUS_TRUE,
+		Reason:             "TransportConnectionSet",
+		Message:            "Use customized transport, connection has set using provided secret",
+		LastTransitionTime: initialTransition,
+	}
+}
+
+func setupBYOTransportReconcilerTest(
+	t *testing.T,
+	mghKey types.NamespacedName,
+	initialTransition metav1.Time,
+	extraObjs ...client.Object,
+) (*TransportReconciler, client.Client, *fakeAddonManager) {
+	t.Helper()
+	origMGHKey := config.GetMGHNamespacedName()
+	origConn := config.GetTransporterConn()
+	origTransporter := config.GetTransporter()
+	origBYO := config.IsBYOKafka()
+	origACMReady := config.IsACMResourceReady()
+	origAddonMgr := config.GetAddonManager()
+	t.Cleanup(func() {
+		config.SetMGHNamespacedName(origMGHKey)
+		config.SetTransporterConn(origConn)
+		config.SetTransporter(origTransporter)
+		config.SetBYOKafka(origBYO)
+		config.SetACMResourceReady(origACMReady)
+		config.SetAddonManager(origAddonMgr)
+	})
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme), "corev1 scheme registration must succeed")
+	require.NoError(t, v1alpha4.AddToScheme(scheme), "v1alpha4 scheme registration must succeed")
+
+	mgh := &v1alpha4.MulticlusterGlobalHub{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      mghKey.Name,
+			Namespace: mghKey.Namespace,
+		},
+		Spec: v1alpha4.MulticlusterGlobalHubSpec{
+			DataLayerSpec: v1alpha4.DataLayerSpec{
+				Kafka: v1alpha4.KafkaSpec{
+					KafkaTopics: v1alpha4.KafkaTopics{
+						SpecTopic:   "gh-spec",
+						StatusTopic: "gh-status",
+					},
+				},
+			},
+		},
+		Status: v1alpha4.MulticlusterGlobalHubStatus{
+			Components: map[string]v1alpha4.StatusCondition{
+				config.COMPONENTS_KAFKA_NAME: newBYOKafkaStatus(initialTransition),
+			},
+		},
+	}
+
+	sharedSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      constants.GHTransportSecretName,
+			Namespace: mghKey.Namespace,
+		},
+		Data: map[string][]byte{
+			"bootstrap_server": []byte("kafka.example.com:9093"),
+			"ca.crt":           []byte("shared-ca"),
+			"client.crt":       []byte("shared-cert"),
+			"client.key":       []byte("shared-key"),
+		},
+	}
+
+	objs := append([]client.Object{mgh, sharedSecret}, extraObjs...)
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha4.MulticlusterGlobalHub{}).
+		WithObjects(objs...).
+		Build()
+
+	config.SetMGHNamespacedName(mghKey)
+	config.SetTransporterConn(nil)
+	config.SetACMResourceReady(true)
+	spyAddonMgr := &fakeAddonManager{}
+	config.SetAddonManager(spyAddonMgr)
+
+	r := NewTransportReconciler(&migrationACLSetupFailManager{
+		client: fakeClient,
+		scheme: scheme,
+	})
+	ctx := context.Background()
+
+	// Seed the cached shared connection via an initial MGH reconcile.
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: mghKey})
+	require.NoError(t, err, "initial MGH reconcile must succeed")
+	assert.Empty(t, spyAddonMgr.triggers, "initial MGH reconcile must not directly trigger a per-hub addon")
+
+	resetBYOKafkaStatus(t, ctx, fakeClient, mghKey, initialTransition)
+	spyAddonMgr.triggers = nil
+	return r, fakeClient, spyAddonMgr
+}
+
+func resetBYOKafkaStatus(
+	t *testing.T,
+	ctx context.Context,
+	c client.Client,
+	mghKey types.NamespacedName,
+	initialTransition metav1.Time,
+) {
+	t.Helper()
+	cur := &v1alpha4.MulticlusterGlobalHub{}
+	require.NoError(t, c.Get(ctx, mghKey, cur), "fetching MGH to reset kafka status must succeed")
+	cur.Status.Components[config.COMPONENTS_KAFKA_NAME] = newBYOKafkaStatus(initialTransition)
+	require.NoError(t, c.Status().Update(ctx, cur), "resetting MGH kafka component status must succeed")
+}
+
+func secretReqForTest(t *testing.T, ctx context.Context, namespace, name string) ctrl.Request {
+	t.Helper()
+	reqs := secretRequestMapper(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+	})
+	require.Len(t, reqs, 1, "secretRequestMapper must emit exactly one tagged reconcile request")
+	return reqs[0]
+}
+
+// TestReconcileBYOPerHubSecretTriggersAddonAndMGHStatus verifies that a per-hub BYO Kafka transport
+// secret event in the MGH namespace forces an MGH kafka component status update and triggers the
+// addon for that hub, so the spoke transport-config ManifestWork is re-rendered (ACM-52054).
+func TestReconcileBYOPerHubSecretTriggersAddonAndMGHStatus(t *testing.T) {
+	const ns = "multicluster-global-hub"
+	mghKey := types.NamespacedName{Namespace: ns, Name: "multiclusterglobalhub"}
+	initialTransition := metav1.NewTime(time.Now().Add(-5 * time.Minute).Truncate(time.Second))
+	r, fakeClient, spyAddonMgr := setupBYOTransportReconcilerTest(t, mghKey, initialTransition)
+	ctx := context.Background()
+
+	_, err := r.Reconcile(ctx, secretReqForTest(t, ctx, ns, constants.GHTransportSecretNameForCluster("hub1")))
+	require.NoError(t, err, "reconciling per-hub BYO secret event in MGH namespace must succeed")
+
+	cur := &v1alpha4.MulticlusterGlobalHub{}
+	require.NoError(t, fakeClient.Get(ctx, mghKey, cur), "fetching MGH after per-hub secret reconcile must succeed")
+	assert.True(t, cur.Status.Components[config.COMPONENTS_KAFKA_NAME].LastTransitionTime.After(initialTransition.Time),
+		"per-hub BYO secret event must advance MGH kafka component LastTransitionTime")
+	assert.Equal(t, []triggerCall{{
+		clusterName: "hub1",
+		addonName:   constants.GHClusterManagementAddonName,
+	}}, spyAddonMgr.triggers, "per-hub BYO secret event must trigger that hub's addon")
+}
+
+// TestReconcileBYOPerHubSecretUnrelatedNamespaceIgnored verifies that a per-hub secret in an
+// unrelated namespace does not bump MGH status or trigger any addon.
+func TestReconcileBYOPerHubSecretUnrelatedNamespaceIgnored(t *testing.T) {
+	const ns = "multicluster-global-hub"
+	mghKey := types.NamespacedName{Namespace: ns, Name: "multiclusterglobalhub"}
+	initialTransition := metav1.NewTime(time.Now().Add(-5 * time.Minute).Truncate(time.Second))
+	r, fakeClient, spyAddonMgr := setupBYOTransportReconcilerTest(t, mghKey, initialTransition)
+	ctx := context.Background()
+
+	_, err := r.Reconcile(ctx, secretReqForTest(t, ctx, "other-namespace", constants.GHTransportSecretNameForCluster("hub1")))
+	require.NoError(t, err, "reconciling per-hub secret event in unrelated namespace must succeed")
+
+	cur := &v1alpha4.MulticlusterGlobalHub{}
+	require.NoError(t, fakeClient.Get(ctx, mghKey, cur), "fetching MGH after unrelated-namespace secret event must succeed")
+	assert.Equal(t, initialTransition.Time, cur.Status.Components[config.COMPONENTS_KAFKA_NAME].LastTransitionTime.Time,
+		"per-hub secret in another namespace must not bump MGH status")
+	assert.Empty(t, spyAddonMgr.triggers, "per-hub secret in another namespace must not trigger any addon")
+}
+
+// TestReconcileBYOPerHubSecretNoLoopFollowUp verifies that follow-up MGH reconciles (steady-state
+// and after a per-hub secret status update) short-circuit without bumping status or triggering addons.
+func TestReconcileBYOPerHubSecretNoLoopFollowUp(t *testing.T) {
+	const ns = "multicluster-global-hub"
+	mghKey := types.NamespacedName{Namespace: ns, Name: "multiclusterglobalhub"}
+	initialTransition := metav1.NewTime(time.Now().Add(-5 * time.Minute).Truncate(time.Second))
+	r, fakeClient, spyAddonMgr := setupBYOTransportReconcilerTest(t, mghKey, initialTransition)
+	ctx := context.Background()
+
+	// Steady-state MGH reconcile with unchanged shared secret must not bump status.
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: mghKey})
+	require.NoError(t, err, "steady-state MGH reconcile must succeed")
+
+	cur := &v1alpha4.MulticlusterGlobalHub{}
+	require.NoError(t, fakeClient.Get(ctx, mghKey, cur), "fetching MGH after steady-state reconcile must succeed")
+	assert.Equal(t, initialTransition.Time, cur.Status.Components[config.COMPONENTS_KAFKA_NAME].LastTransitionTime.Time,
+		"MGH reconcile with unchanged shared secret must not bump LastTransitionTime")
+	assert.Empty(t, spyAddonMgr.triggers, "steady-state MGH reconcile must not trigger any addon")
+
+	// Trigger a per-hub secret update, then confirm the follow-up MGH reconcile short-circuits.
+	_, err = r.Reconcile(ctx, secretReqForTest(t, ctx, ns, constants.GHTransportSecretNameForCluster("hub1")))
+	require.NoError(t, err, "per-hub secret reconcile before follow-up check must succeed")
+	require.NoError(t, fakeClient.Get(ctx, mghKey, cur), "fetching MGH after per-hub secret reconcile must succeed")
+	afterPerHubTransition := cur.Status.Components[config.COMPONENTS_KAFKA_NAME].LastTransitionTime
+	spyAddonMgr.triggers = nil
+
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: mghKey})
+	require.NoError(t, err, "follow-up MGH reconcile after per-hub status update must succeed")
+	require.NoError(t, fakeClient.Get(ctx, mghKey, cur), "fetching MGH after follow-up reconcile must succeed")
+	assert.Equal(t, afterPerHubTransition.Time, cur.Status.Components[config.COMPONENTS_KAFKA_NAME].LastTransitionTime.Time,
+		"follow-up MGH reconcile must not re-update status")
+	assert.Empty(t, spyAddonMgr.triggers, "follow-up MGH reconcile must not trigger any addon")
+}
+
+// TestReconcileBYOPerHubSecretNilAddonManager verifies that a per-hub secret event before the
+// addon manager starts does not panic and still advances MGH status.
+func TestReconcileBYOPerHubSecretNilAddonManager(t *testing.T) {
+	const ns = "multicluster-global-hub"
+	mghKey := types.NamespacedName{Namespace: ns, Name: "multiclusterglobalhub"}
+	initialTransition := metav1.NewTime(time.Now().Add(-5 * time.Minute).Truncate(time.Second))
+	r, fakeClient, _ := setupBYOTransportReconcilerTest(t, mghKey, initialTransition)
+	ctx := context.Background()
+
+	config.SetAddonManager(nil)
+	_, err := r.Reconcile(ctx, secretReqForTest(t, ctx, ns, constants.GHTransportSecretNameForCluster("hub2")))
+	require.NoError(t, err, "reconciling per-hub secret event with nil addonManager must succeed")
+
+	cur := &v1alpha4.MulticlusterGlobalHub{}
+	require.NoError(t, fakeClient.Get(ctx, mghKey, cur), "fetching MGH after nil-addonManager reconcile must succeed")
+	assert.True(t, cur.Status.Components[config.COMPONENTS_KAFKA_NAME].LastTransitionTime.After(initialTransition.Time),
+		"per-hub BYO secret event with nil addonManager must still advance MGH status")
+}
+
+// TestReconcileBYOSharedSecretRotation verifies that shared BYO secret rotation advances MGH status
+// via updateConn without issuing a direct per-hub addon trigger.
+func TestReconcileBYOSharedSecretRotation(t *testing.T) {
+	const ns = "multicluster-global-hub"
+	mghKey := types.NamespacedName{Namespace: ns, Name: "multiclusterglobalhub"}
+	initialTransition := metav1.NewTime(time.Now().Add(-5 * time.Minute).Truncate(time.Second))
+	r, fakeClient, spyAddonMgr := setupBYOTransportReconcilerTest(t, mghKey, initialTransition)
+	ctx := context.Background()
+
+	updatedShared := &corev1.Secret{}
+	sharedKey := types.NamespacedName{Namespace: ns, Name: constants.GHTransportSecretName}
+	require.NoError(t, fakeClient.Get(ctx, sharedKey, updatedShared), "fetching shared BYO secret must succeed")
+	updatedShared.Data["client.crt"] = []byte("rotated-shared-cert")
+	require.NoError(t, fakeClient.Update(ctx, updatedShared), "updating shared BYO secret must succeed")
+
+	_, err := r.Reconcile(ctx, secretReqForTest(t, ctx, ns, constants.GHTransportSecretName))
+	require.NoError(t, err, "reconciling shared BYO secret rotation must succeed")
+
+	cur := &v1alpha4.MulticlusterGlobalHub{}
+	require.NoError(t, fakeClient.Get(ctx, mghKey, cur), "fetching MGH after shared BYO secret rotation must succeed")
+	assert.True(t, cur.Status.Components[config.COMPONENTS_KAFKA_NAME].LastTransitionTime.After(initialTransition.Time),
+		"shared BYO secret content change must advance MGH status")
+	assert.Empty(t, spyAddonMgr.triggers, "shared BYO secret change relies on MetaController fanout")
+}
+
+// TestReconcileMGHNamedLikeTransportSecretIsNotTreatedAsPerHubEvent guards against parsing an MGH
+// event name as a per-hub transport secret name (CodeRabbit review on #3015). Requests carry only
+// namespace/name, so an MGH whose own name looks like a per-hub secret must not force a status
+// update or an addon Trigger - that would loop, because MGHPred admits every update.
+func TestReconcileMGHNamedLikeTransportSecretIsNotTreatedAsPerHubEvent(t *testing.T) {
+	origMGHKey := config.GetMGHNamespacedName()
+	origConn := config.GetTransporterConn()
+	origTransporter := config.GetTransporter()
+	origBYO := config.IsBYOKafka()
+	origACMReady := config.IsACMResourceReady()
+	origAddonMgr := config.GetAddonManager()
+	t.Cleanup(func() {
+		config.SetMGHNamespacedName(origMGHKey)
+		config.SetTransporterConn(origConn)
+		config.SetTransporter(origTransporter)
+		config.SetBYOKafka(origBYO)
+		config.SetACMResourceReady(origACMReady)
+		config.SetAddonManager(origAddonMgr)
+	})
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme), "corev1 scheme registration must succeed")
+	require.NoError(t, v1alpha4.AddToScheme(scheme), "v1alpha4 scheme registration must succeed")
+
+	const ns = "multicluster-global-hub"
+	// An MGH whose name collides with a per-hub BYO transport secret name.
+	mghKey := types.NamespacedName{Namespace: ns, Name: constants.GHTransportSecretNameForCluster("hub1")}
+	initialTransition := metav1.NewTime(time.Now().Add(-5 * time.Minute).Truncate(time.Second))
+
+	mgh := &v1alpha4.MulticlusterGlobalHub{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      mghKey.Name,
+			Namespace: mghKey.Namespace,
+		},
+		Spec: v1alpha4.MulticlusterGlobalHubSpec{
+			DataLayerSpec: v1alpha4.DataLayerSpec{
+				Kafka: v1alpha4.KafkaSpec{
+					KafkaTopics: v1alpha4.KafkaTopics{
+						SpecTopic:   "gh-spec",
+						StatusTopic: "gh-status",
+					},
+				},
+			},
+		},
+		Status: v1alpha4.MulticlusterGlobalHubStatus{
+			Components: map[string]v1alpha4.StatusCondition{
+				config.COMPONENTS_KAFKA_NAME: {
+					Kind:               "TransportConnection",
+					Name:               config.COMPONENTS_KAFKA_NAME,
+					Type:               config.COMPONENTS_AVAILABLE,
+					Status:             config.CONDITION_STATUS_TRUE,
+					Reason:             "TransportConnectionSet",
+					Message:            "Use customized transport, connection has set using provided secret",
+					LastTransitionTime: initialTransition,
+				},
+			},
+		},
+	}
+
+	sharedSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      constants.GHTransportSecretName,
+			Namespace: ns,
+		},
+		Data: map[string][]byte{
+			"bootstrap_server": []byte("kafka.example.com:9093"),
+			"ca.crt":           []byte("shared-ca"),
+			"client.crt":       []byte("shared-cert"),
+			"client.key":       []byte("shared-key"),
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha4.MulticlusterGlobalHub{}).
+		WithObjects(mgh, sharedSecret).
+		Build()
+
+	config.SetMGHNamespacedName(mghKey)
+	config.SetTransporterConn(nil)
+	config.SetACMResourceReady(true)
+	spyAddonMgr := &fakeAddonManager{}
+	config.SetAddonManager(spyAddonMgr)
+
+	r := NewTransportReconciler(&migrationACLSetupFailManager{client: fakeClient, scheme: scheme})
+	ctx := context.Background()
+
+	// First reconcile seeds the shared connection; second is the steady-state MGH reconcile.
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: mghKey})
+	require.NoError(t, err, "initial reconcile of colliding-name MGH must succeed")
+
+	cur := &v1alpha4.MulticlusterGlobalHub{}
+	require.NoError(t, fakeClient.Get(ctx, mghKey, cur), "fetching colliding-name MGH after initial reconcile must succeed")
+	cur.Status.Components[config.COMPONENTS_KAFKA_NAME] = v1alpha4.StatusCondition{
+		Kind:               "TransportConnection",
+		Name:               config.COMPONENTS_KAFKA_NAME,
+		Type:               config.COMPONENTS_AVAILABLE,
+		Status:             config.CONDITION_STATUS_TRUE,
+		Reason:             "TransportConnectionSet",
+		Message:            "Use customized transport, connection has set using provided secret",
+		LastTransitionTime: initialTransition,
+	}
+	require.NoError(t, fakeClient.Status().Update(ctx, cur), "resetting colliding-name MGH kafka status must succeed")
+	spyAddonMgr.triggers = nil
+
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: mghKey})
+	require.NoError(t, err, "steady-state reconcile of colliding-name MGH must succeed")
+	require.NoError(t, fakeClient.Get(ctx, mghKey, cur), "fetching colliding-name MGH after steady-state reconcile must succeed")
+	assert.Equal(t, initialTransition.Time, cur.Status.Components[config.COMPONENTS_KAFKA_NAME].LastTransitionTime.Time,
+		"MGH event whose name looks like a per-hub secret must not force a status update")
+	assert.Empty(t, spyAddonMgr.triggers,
+		"MGH event whose name looks like a per-hub secret must not trigger a per-hub addon")
+
+	// A per-hub Secret that carries exactly the MGH's name must still be handled as a Secret event
+	// through secretRequestMapper (Create/Update), while a follow-up MGH reconcile while that
+	// colliding Secret exists must NOT trigger a loop, and deleting the colliding Secret must still
+	// trigger the per-hub reconcile so the spoke falls back to the shared secret.
+	collidingSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      mghKey.Name,
+			Namespace: ns,
+		},
+		Data: map[string][]byte{
+			"bootstrap_server": []byte("per-hub.example.com:9093"),
+			"ca.crt":           []byte("per-hub-ca"),
+			"client.crt":       []byte("per-hub-cert"),
+			"client.key":       []byte("per-hub-key"),
+		},
+	}
+	require.NoError(t, fakeClient.Create(ctx, collidingSecret), "creating colliding per-hub Secret must succeed")
+	collidingReqs := secretRequestMapper(ctx, collidingSecret)
+	require.Len(t, collidingReqs, 1, "secretRequestMapper must emit one request for colliding per-hub Secret")
+
+	resetKafkaStatus := func() {
+		require.NoError(t, fakeClient.Get(ctx, mghKey, cur), "fetching MGH before status reset must succeed")
+		cur.Status.Components[config.COMPONENTS_KAFKA_NAME] = v1alpha4.StatusCondition{
+			Kind:               "TransportConnection",
+			Name:               config.COMPONENTS_KAFKA_NAME,
+			Type:               config.COMPONENTS_AVAILABLE,
+			Status:             config.CONDITION_STATUS_TRUE,
+			Reason:             "TransportConnectionSet",
+			Message:            "Use customized transport, connection has set using provided secret",
+			LastTransitionTime: initialTransition,
+		}
+		require.NoError(t, fakeClient.Status().Update(ctx, cur), "updating MGH kafka status during reset must succeed")
+		spyAddonMgr.triggers = nil
+	}
+
+	// 1. Secret Create/Update event for the colliding Secret triggers the hub's addon and bumps status.
+	resetKafkaStatus()
+	_, err = r.Reconcile(ctx, collidingReqs[0])
+	require.NoError(t, err, "reconciling colliding per-hub Secret create/update event must succeed")
+	require.NoError(t, fakeClient.Get(ctx, mghKey, cur), "fetching MGH after colliding Secret create/update must succeed")
+	assert.True(t, cur.Status.Components[config.COMPONENTS_KAFKA_NAME].LastTransitionTime.After(initialTransition.Time),
+		"colliding per-hub Secret event must advance MGH status")
+	assert.Equal(t, []triggerCall{{
+		clusterName: "hub1",
+		addonName:   constants.GHClusterManagementAddonName,
+	}}, spyAddonMgr.triggers,
+		"a per-hub Secret sharing the MGH name must still trigger that hub's addon")
+
+	// 2. Follow-up MGH reconcile while the colliding Secret STILL exists must NOT loop or trigger.
+	afterCreateTransition := cur.Status.Components[config.COMPONENTS_KAFKA_NAME].LastTransitionTime
+	spyAddonMgr.triggers = nil
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: mghKey})
+	require.NoError(t, err, "follow-up MGH reconcile while colliding Secret exists must succeed")
+	require.NoError(t, fakeClient.Get(ctx, mghKey, cur), "fetching MGH after follow-up reconcile with colliding Secret must succeed")
+	assert.Equal(
+		t,
+		afterCreateTransition.Time,
+		cur.Status.Components[config.COMPONENTS_KAFKA_NAME].LastTransitionTime.Time,
+		"follow-up MGH reconcile while colliding Secret exists must not force a status update",
+	)
+	assert.Empty(t, spyAddonMgr.triggers,
+		"follow-up MGH reconcile while colliding Secret exists must not trigger the addon")
+
+	// 3. Deleting the colliding Secret (now absent from the API server) must still trigger fallback.
+	require.NoError(t, fakeClient.Delete(ctx, collidingSecret), "deleting colliding per-hub Secret must succeed")
+	resetKafkaStatus()
+	_, err = r.Reconcile(ctx, collidingReqs[0])
+	require.NoError(t, err, "reconciling colliding per-hub Secret delete event must succeed")
+	require.NoError(t, fakeClient.Get(ctx, mghKey, cur), "fetching MGH after colliding Secret delete must succeed")
+	assert.True(t, cur.Status.Components[config.COMPONENTS_KAFKA_NAME].LastTransitionTime.After(initialTransition.Time),
+		"deleting a colliding per-hub Secret must still advance MGH status")
+	assert.Equal(t, []triggerCall{{
+		clusterName: "hub1",
+		addonName:   constants.GHClusterManagementAddonName,
+	}}, spyAddonMgr.triggers,
+		"deleting a colliding per-hub Secret must still trigger fallback to the shared secret")
+
+	assert.Nil(t, secretRequestMapper(ctx, nil), "secretRequestMapper must return nil for a nil object")
+}

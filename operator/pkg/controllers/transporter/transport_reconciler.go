@@ -2,6 +2,7 @@ package transporter
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -37,7 +38,6 @@ var (
 	log                 = logger.DefaultZapLogger()
 	isResourceRemoved   = true
 	transportReconciler *TransportReconciler
-	updateConn          bool
 )
 
 type TransportReconciler struct {
@@ -76,13 +76,33 @@ func StartController(controllerOption config.ControllerOption) (config.Controlle
 
 var migrationACLReconcilerSetup = setupMigrationACLReconciler
 
+// secretRequestPrefix tags queued Secret watch requests so Reconcile can distinguish Secret
+// events from MulticlusterGlobalHub events even when both share the same namespace/name.
+// ":" is not valid in Kubernetes resource names, so this prefix never collides with an MGH name.
+const secretRequestPrefix = "secret:" // #nosec G101
+
+func secretRequestMapper(_ context.Context, obj client.Object) []ctrl.Request {
+	if obj == nil {
+		return nil
+	}
+	return []ctrl.Request{
+		{
+			NamespacedName: types.NamespacedName{
+				Namespace: obj.GetNamespace(),
+				Name:      secretRequestPrefix + obj.GetName(),
+			},
+		},
+	}
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *TransportReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).Named("transport").
 		For(&v1alpha4.MulticlusterGlobalHub{},
 			builder.WithPredicates(config.MGHPred)).
 		Watches(&corev1.Secret{},
-			&handler.EnqueueRequestForObject{}, builder.WithPredicates(secretPred)).
+			handler.EnqueueRequestsFromMapFunc(secretRequestMapper),
+			builder.WithPredicates(secretPred)).
 		Complete(r)
 }
 
@@ -139,6 +159,7 @@ func (r *TransportReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, nil
 	}
 	var reconcileErr error
+	var forceUpdate bool
 	defer func() {
 		if !config.IsBYOKafka() {
 			return
@@ -147,7 +168,7 @@ func (r *TransportReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		err = config.UpdateMGHComponent(
 			ctx, r.GetClient(),
 			getTransportComponentStatus(reconcileErr),
-			updateConn,
+			forceUpdate,
 		)
 		if err != nil {
 			log.Errorf("failed to update mgh status, err:%v", err)
@@ -199,7 +220,19 @@ func (r *TransportReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		updateConn = config.SetTransporterConn(conn)
+		updateConn := config.SetTransporterConn(conn)
+		// Only Secret watch requests carry secretRequestPrefix, so MGH events are never parsed as
+		// per-hub transport secrets (even if an MGH and a Secret share the same namespace/name),
+		// and Secret delete events still trigger reconciliation after the Secret is gone.
+		perHubCluster := ""
+		if secretName, isSecretReq := strings.CutPrefix(req.Name, secretRequestPrefix); isSecretReq &&
+			req.Namespace == mgh.Namespace {
+			perHubCluster = constants.ClusterNameFromGHTransportSecret(secretName)
+		}
+		forceUpdate = updateConn || perHubCluster != ""
+		if perHubCluster != "" && config.IsACMResourceReady() && config.GetAddonManager() != nil {
+			config.GetAddonManager().Trigger(perHubCluster, constants.GHClusterManagementAddonName)
+		}
 	}
 	return ctrl.Result{}, nil
 }
