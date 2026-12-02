@@ -3,10 +3,13 @@ package controller
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"testing"
+	"time"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -341,5 +344,139 @@ func TestTransportCtrl_ReconcileConsumer(t *testing.T) {
 		err := ctrl.ReconcileConsumer(ctx)
 		assert.NoError(t, err)
 		assert.True(t, mock.reconnectCalled)
+		assert.Same(t, mock, ctrl.transportClient.consumer)
 	})
+
+	// Test case 4: Reconnect preserves the initial GenericConsumer instance and its EventChan
+	t.Run("Reconnect preserves GenericConsumer instance and EventChan", func(t *testing.T) {
+		runCtx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		tc := &TransportCtrl{
+			transportConfig: &transport.TransportInternalConfig{
+				TransportType: string(transport.Chan),
+				KafkaCredential: &transport.KafkaConfig{
+					ConsumerGroupID: "test-group",
+					SpecTopic:       "spec-topic",
+					StatusTopic:     "status-topic",
+				},
+			},
+			transportClient: &TransportClient{},
+			inManager:       true,
+		}
+
+		require.NoError(t, tc.ReconcileConsumer(runCtx))
+		initialConsumer := tc.transportClient.consumer
+		require.NotNil(t, initialConsumer)
+		initialChan := initialConsumer.EventChan()
+
+		// Trigger reconnect (e.g. topic or consumer group change).
+		tc.transportConfig.KafkaCredential.StatusTopic = "status-topic-v2"
+		require.NoError(t, tc.ReconcileConsumer(runCtx))
+
+		// The superseded generation exits asynchronously; poll for a bounded window to make sure
+		// its exit never marks the consumer for reconnection (onStop stays quiet).
+		assert.Never(t, func() bool {
+			tc.mutex.Lock()
+			defer tc.mutex.Unlock()
+			return tc.consumerNeedsReconnect
+		}, 300*time.Millisecond, 10*time.Millisecond,
+			"intentional reconnect must not mark consumerNeedsReconnect")
+
+		tc.mutex.Lock()
+		currentConsumer := tc.transportClient.consumer
+		tc.mutex.Unlock()
+
+		assert.Same(t, initialConsumer, currentConsumer,
+			"consumer reference must not be cleared to nil on intentional reconnect")
+		assert.Equal(t, initialChan, currentConsumer.EventChan())
+	})
+}
+
+type mockProducer struct {
+	reconnectCalled bool
+	reconnectErr    error
+}
+
+func (mp *mockProducer) SendEvent(ctx context.Context, evt cloudevents.Event) error {
+	return nil
+}
+
+func (mp *mockProducer) Reconnect(cfg *transport.TransportInternalConfig, topic string) error {
+	mp.reconnectCalled = true
+	return mp.reconnectErr
+}
+
+// TestTransportCtrl_ReconcileRetriesAfterConsumerFailure covers a kafka credential update whose consumer
+// reconnect fails: the retry must reconnect the consumer again and still reconcile the producer and invoke
+// the transport callback, even though ReconcileKafkaCredential no longer reports a change.
+func TestTransportCtrl_ReconcileRetriesAfterConsumerFailure(t *testing.T) {
+	ctx := context.TODO()
+	s := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(s))
+	fakeClient := fake.NewClientBuilder().WithScheme(s).Build()
+
+	kafkaConn := &transport.KafkaConfig{
+		BootstrapServer: "localhost:3031",
+		StatusTopic:     "event",
+		SpecTopic:       "spec",
+		ConsumerGroupID: "test-group",
+		CACert:          base64.StdEncoding.EncodeToString([]byte("11")),
+		ClientCert:      base64.StdEncoding.EncodeToString([]byte("12")),
+		ClientKey:       base64.StdEncoding.EncodeToString([]byte("13")),
+	}
+	kafkaConnYaml, err := kafkaConn.YamlMarshal(false)
+	require.NoError(t, err)
+	require.NoError(t, fakeClient.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test-secret"},
+		Data:       map[string][]byte{"kafka.yaml": kafkaConnYaml},
+	}))
+
+	mockCons := &mockConsumer{reconnectErr: errors.New("transient kafka error")}
+	mockProd := &mockProducer{}
+	callbackCount := 0
+	tc := &TransportCtrl{
+		secretNamespace: "default",
+		secretName:      "test-secret",
+		transportConfig: &transport.TransportInternalConfig{
+			KafkaCredential: &transport.KafkaConfig{},
+		},
+		transportCallback: func(transport.TransportClient) error {
+			callbackCount++
+			return nil
+		},
+		transportClient: &TransportClient{consumer: mockCons, producer: mockProd},
+		runtimeClient:   fakeClient,
+		inManager:       true,
+	}
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "test-secret"}}
+
+	// 1. credential update, consumer reconnect fails: requeue and keep both retry flags.
+	result, err := tc.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, 5*time.Second, result.RequeueAfter)
+	assert.True(t, mockCons.reconnectCalled)
+	assert.False(t, mockProd.reconnectCalled)
+	assert.True(t, tc.consumerNeedsReconnect)
+	assert.True(t, tc.kafkaUpdatePending)
+	assert.Equal(t, 0, callbackCount)
+
+	// 2. retry with the credential unchanged: reconnect consumer again, then reconnect existing producer and invoke callback.
+	mockCons.reconnectCalled, mockCons.reconnectErr = false, nil
+	result, err = tc.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Zero(t, result.RequeueAfter)
+	assert.True(t, mockCons.reconnectCalled, "failed consumer reconnect must be retried")
+	assert.True(t, mockProd.reconnectCalled, "pending producer reconnect must run on retry")
+	assert.False(t, tc.consumerNeedsReconnect)
+	assert.False(t, tc.kafkaUpdatePending)
+	assert.Equal(t, 1, callbackCount, "pending transport callback must run on retry")
+
+	// 3. steady state: nothing to do.
+	mockCons.reconnectCalled, mockProd.reconnectCalled = false, false
+	_, err = tc.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.False(t, mockCons.reconnectCalled)
+	assert.False(t, mockProd.reconnectCalled)
+	assert.Equal(t, 1, callbackCount)
 }

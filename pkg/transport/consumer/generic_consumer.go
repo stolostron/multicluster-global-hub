@@ -45,6 +45,9 @@ type GenericConsumer struct {
 	migrationCancel context.CancelFunc
 	kafkaConsumer   *kafka.Consumer
 
+	generation uint64
+	onStop     func()
+
 	mutex sync.Mutex
 
 	// topicMetadataRefreshInterval reflects the topic.metadata.refresh.interval.ms and
@@ -67,6 +70,15 @@ func EnableDatabaseOffset(enableOffset bool) GenericConsumeOption {
 func SetTopicMetadataRefreshInterval(interval int) GenericConsumeOption {
 	return func(c *GenericConsumer) error {
 		c.topicMetadataRefreshInterval = interval
+		return nil
+	}
+}
+
+// WithOnStop registers a callback invoked when the active consumer receiver stops
+// unexpectedly (not due to an intentional Reconnect or parent context cancellation).
+func WithOnStop(fn func()) GenericConsumeOption {
+	return func(c *GenericConsumer) error {
+		c.onStop = fn
 		return nil
 	}
 }
@@ -172,11 +184,15 @@ func (c *GenericConsumer) Reconnect(ctx context.Context,
 	tranConfig *transport.TransportInternalConfig, topics []string,
 ) error {
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
+
+	// Advance generation first so the cancelled previous receiver does not trigger onStop.
+	c.generation++
+	gen := c.generation
 
 	// close the previous consumer
 	if c.consumerCancel != nil {
 		c.consumerCancel()
+		c.consumerCancel = nil
 	}
 	if c.migrationCancel != nil {
 		c.migrationCancel()
@@ -185,13 +201,17 @@ func (c *GenericConsumer) Reconnect(ctx context.Context,
 
 	err := c.initClient(tranConfig, topics)
 	if err != nil {
+		c.mutex.Unlock()
 		return err
 	}
-	c.consumerCtx, c.consumerCancel = context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
+	c.consumerCtx, c.consumerCancel = runCtx, cancel
+	c.mutex.Unlock()
+
 	consumerGroupId := tranConfig.KafkaCredential.ConsumerGroupID
 	go func() {
 		log.Infof("reconnect consumer: %s", consumerGroupId)
-		if err := c.Start(c.consumerCtx); err != nil {
+		if err := c.startGeneration(ctx, runCtx, gen); err != nil {
 			log.Warnf("stop the consumer(%s): %v", consumerGroupId, err)
 		}
 		log.Infof("consumer stopped: %s", consumerGroupId)
@@ -200,33 +220,75 @@ func (c *GenericConsumer) Reconnect(ctx context.Context,
 }
 
 func (c *GenericConsumer) Start(ctx context.Context) error {
-	receiveContext := cectx.WithLogger(ctx, logger.ZapLogger("cloudevents"))
-	if c.enableDatabaseOffset {
+	c.mutex.Lock()
+	// A Reconnect that ran before this initial Start already installed (or superseded) the receiver;
+	// do not replace its cancel func or start a second concurrent receiver.
+	if c.consumerCancel != nil || c.generation != 0 {
+		c.mutex.Unlock()
+		log.Infof("consumer receiver already started by reconnect, skip the initial start")
+		return nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	c.consumerCtx, c.consumerCancel = runCtx, cancel
+	gen := c.generation
+	c.mutex.Unlock()
+
+	return c.startGeneration(ctx, runCtx, gen)
+}
+
+func (c *GenericConsumer) startGeneration(parentCtx, runCtx context.Context, gen uint64) error {
+	defer func() {
+		var onStop func()
+		c.mutex.Lock()
+		if c.generation == gen && parentCtx.Err() == nil {
+			onStop = c.onStop
+		}
+		c.mutex.Unlock()
+		if onStop != nil {
+			onStop()
+		}
+	}()
+
+	c.mutex.Lock()
+	if c.generation != gen {
+		c.mutex.Unlock()
+		return nil
+	}
+	ceClient := c.client
+	migrationClient := c.migrationClient
+	enableDBOffset := c.enableDatabaseOffset
+	c.mutex.Unlock()
+
+	receiveContext := cectx.WithLogger(runCtx, logger.ZapLogger("cloudevents"))
+	if enableDBOffset {
 		offsets, err := getInitOffset(config.GetKafkaOwnerIdentity())
 		if err != nil {
 			return err
 		}
 		log.Infow("init consumer with database offsets", "offsets", offsets)
 		if len(offsets) > 0 {
-			receiveContext = kafka_confluent.WithTopicPartitionOffsets(ctx, offsets)
+			receiveContext = kafka_confluent.WithTopicPartitionOffsets(receiveContext, offsets)
 		}
 	}
 	// each time the consumer starts, it will only log the first message
 	receivedMessage := false
-	c.consumerCtx, c.consumerCancel = context.WithCancel(receiveContext)
 	var migrationCancel context.CancelFunc
-	if c.migrationClient != nil {
+	if migrationClient != nil {
 		migrationCtx, cancel := context.WithCancel(receiveContext)
 		migrationCancel = cancel
-		c.migrationCancel = cancel
-		go c.receiveMigrationEvents(migrationCtx, c.migrationClient)
+		c.mutex.Lock()
+		if c.generation == gen {
+			c.migrationCancel = cancel
+		}
+		c.mutex.Unlock()
+		go c.receiveMigrationEvents(migrationCtx, migrationClient)
 	}
 	defer func() {
 		if migrationCancel != nil {
 			migrationCancel()
 		}
 	}()
-	err := c.client.StartReceiver(c.consumerCtx, func(ctx context.Context, event cloudevents.Event) ceprotocol.Result {
+	err := ceClient.StartReceiver(receiveContext, func(ctx context.Context, event cloudevents.Event) ceprotocol.Result {
 		log.Debugw(receivedMessageLog, "event.Source", event.Source(), "event.Type", enum.ShortenEventType(event.Type()))
 
 		if !receivedMessage {
