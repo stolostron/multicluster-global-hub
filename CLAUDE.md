@@ -84,12 +84,13 @@ operator/             OLM operator — deploys manager, agent, Kafka, Postgres, 
   api/                CRD type definitions (MulticlusterGlobalHub, Agent, Migration)
   pkg/controllers/    Operator reconcilers (storage, kafka, grafana, agent, migration)
   config/             Kustomize manifests (CRDs, RBAC, manager, samples)
-manager/              Runs on global hub — syncs spec/status via PostgreSQL and Kafka
-  pkg/spec/           Spec sync: controllers → DB → Kafka → managed hubs
+manager/              Runs on global hub — status sync, migration, and hub management
   pkg/status/         Status sync: Kafka → conflator → DB
-  pkg/controllers/    Migration, backup controllers
+  pkg/migration/      Managed cluster migration controllers
+  pkg/controllers/    Backup controllers
   pkg/processes/      Cronjobs (compliance summarization, managed hub management)
-  pkg/restapis/       REST APIs (clusters, policies, subscriptions)
+  pkg/ha/             High-availability configuration
+  pkg/configs/        Configurations and runtime schemes
 agent/                Runs on managed hub clusters — applies spec, reports status
   pkg/spec/           Applies resources from global hub to managed hub
   pkg/status/         Reports managed-hub status to global hub via Kafka/Inventory API
