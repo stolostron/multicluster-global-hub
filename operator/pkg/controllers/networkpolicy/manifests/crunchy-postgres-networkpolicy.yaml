@@ -1,0 +1,61 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: multicluster-global-hub-crunchy-postgres
+  namespace: {{.Namespace}}
+  labels:
+    global-hub.open-cluster-management.io/managed-by: global-hub-operator
+spec:
+  # Applied only when the operator installs Crunchy Postgres (not BYO). Selects the
+  # instance and pgBackRest repo-host pods of the PostgresCluster.
+  podSelector:
+    matchLabels:
+      postgres-operator.crunchydata.com/cluster: {{.CrunchyClusterName}}
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Cluster-internal traffic: Patroni (8008), pgBackRest TLS between instances and
+  # the repo-host (8432), and streaming replication (5432)
+  - from:
+    - podSelector:
+        matchLabels:
+          postgres-operator.crunchydata.com/cluster: {{.CrunchyClusterName}}
+    ports:
+    - protocol: TCP
+      port: 5432
+    - protocol: TCP
+      port: 8008
+    - protocol: TCP
+      port: 8432
+  # Database clients (manager, grafana, operator, inventory-api, spicedb, backup tools).
+  # No `from` so NodePort/external clients keep working, same as the statefulset policy.
+  - ports:
+    - protocol: TCP
+      port: 5432
+  # Metrics exporter scraped by OpenShift monitoring
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: openshift-monitoring
+    ports:
+    - protocol: TCP
+      port: 9187
+  egress:
+  # Cluster-internal traffic (Patroni, pgBackRest, replication)
+  - to:
+    - podSelector:
+        matchLabels:
+          postgres-operator.crunchydata.com/cluster: {{.CrunchyClusterName}}
+    ports:
+    - protocol: TCP
+      port: 5432
+    - protocol: TCP
+      port: 8008
+    - protocol: TCP
+      port: 8432
+  # pgBackRest cloud repositories (S3, GCS, Azure). DNS and API server egress
+  # come from allow-dns-and-api.
+  - ports:
+    - protocol: TCP
+      port: 443

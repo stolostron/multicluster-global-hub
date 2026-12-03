@@ -53,6 +53,8 @@ const (
 	NetworkPolicyAllowDNSAndAPI = "allow-dns-and-api"
 	NetworkPolicyOperator       = "multicluster-global-hub-operator"
 	NetworkPolicyVolsyncMover   = "volsync-mover"
+	// NetworkPolicyCrunchyPostgres allows traffic for the operator-installed Crunchy PostgresCluster.
+	NetworkPolicyCrunchyPostgres = "multicluster-global-hub-crunchy-postgres"
 
 	volsyncGroupVersion         = "volsync.backube/v1alpha1"
 	volsyncReplicationSourceCRD = "replicationsources.volsync.backube"
@@ -84,7 +86,8 @@ func isWatchedNetworkPolicy(obj client.Object) bool {
 		(obj.GetName() == NetworkPolicyDefaultDenyAll ||
 			obj.GetName() == NetworkPolicyAllowDNSAndAPI ||
 			obj.GetName() == NetworkPolicyOperator ||
-			obj.GetName() == NetworkPolicyVolsyncMover)
+			obj.GetName() == NetworkPolicyVolsyncMover ||
+			obj.GetName() == NetworkPolicyCrunchyPostgres)
 }
 
 func StartController(initOption config.ControllerOption) (config.ControllerInterface, error) {
@@ -180,6 +183,7 @@ func (r *NetworkPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	npDeployer := deployer.NewHoHDeployer(r.GetClient())
 
 	npValues := nputils.BuildBaselineValues(ctx, r.GetClient(), mgh.Namespace, config.COMPONENTS_POSTGRES_NAME)
+	npValues.CrunchyClusterName = config.PostgresName
 	networkPolicyObjects, err := npRenderer.Render("manifests", "", func(profile string) (interface{}, error) {
 		return npValues, nil
 	})
@@ -196,8 +200,17 @@ func (r *NetworkPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if volsyncInstalled {
 		log.Info("volsync is installed, ensuring volsync-mover networkpolicy")
 	} else {
-		networkPolicyObjects = withoutVolsyncMover(networkPolicyObjects)
-		if err := r.deleteVolsyncMoverPolicy(ctx, mgh.Namespace); err != nil {
+		networkPolicyObjects = withoutNetworkPolicy(networkPolicyObjects, NetworkPolicyVolsyncMover)
+		if err := r.deleteManagedNetworkPolicy(ctx, mgh.Namespace, NetworkPolicyVolsyncMover); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	// Crunchy pods exist only when the operator installs Crunchy Postgres, which
+	// ReconcileStorage does only when no BYO storage secret exists.
+	if !config.GetInstallCrunchyOperator(mgh) || npValues.BYOPostgres {
+		networkPolicyObjects = withoutNetworkPolicy(networkPolicyObjects, NetworkPolicyCrunchyPostgres)
+		if err := r.deleteManagedNetworkPolicy(ctx, mgh.Namespace, NetworkPolicyCrunchyPostgres); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -268,10 +281,10 @@ func classifyVolsyncDiscovery(err error) (bool, error) {
 	return false, err
 }
 
-func withoutVolsyncMover(objects []*unstructured.Unstructured) []*unstructured.Unstructured {
+func withoutNetworkPolicy(objects []*unstructured.Unstructured, name string) []*unstructured.Unstructured {
 	filtered := make([]*unstructured.Unstructured, 0, len(objects))
 	for _, obj := range objects {
-		if obj.GetKind() == "NetworkPolicy" && obj.GetName() == NetworkPolicyVolsyncMover {
+		if obj.GetKind() == "NetworkPolicy" && obj.GetName() == name {
 			continue
 		}
 		filtered = append(filtered, obj)
@@ -279,14 +292,14 @@ func withoutVolsyncMover(objects []*unstructured.Unstructured) []*unstructured.U
 	return filtered
 }
 
-func (r *NetworkPolicyReconciler) deleteVolsyncMoverPolicy(ctx context.Context, namespace string) error {
+func (r *NetworkPolicyReconciler) deleteManagedNetworkPolicy(ctx context.Context, namespace, name string) error {
 	np := &networkingv1.NetworkPolicy{}
-	key := types.NamespacedName{Name: NetworkPolicyVolsyncMover, Namespace: namespace}
+	key := types.NamespacedName{Name: name, Namespace: namespace}
 	if err := r.GetClient().Get(ctx, key, np); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
-		return fmt.Errorf("failed to get volsync-mover networkpolicy: %w", err)
+		return fmt.Errorf("failed to get %s networkpolicy: %w", name, err)
 	}
 	if np.Labels[networkPolicyManagedByLabel] != networkPolicyManagedByValue {
 		return nil
@@ -296,7 +309,7 @@ func (r *NetworkPolicyReconciler) deleteVolsyncMoverPolicy(ctx context.Context, 
 		ResourceVersion: &np.ResourceVersion,
 	}
 	if err := r.GetClient().Delete(ctx, np, preconditions); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to delete volsync-mover networkpolicy: %w", err)
+		return fmt.Errorf("failed to delete %s networkpolicy: %w", name, err)
 	}
 	return nil
 }

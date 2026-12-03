@@ -32,6 +32,7 @@ import (
 
 	"github.com/stolostron/multicluster-global-hub/operator/api/operator/v1alpha4"
 	"github.com/stolostron/multicluster-global-hub/operator/pkg/config"
+	operatorconstants "github.com/stolostron/multicluster-global-hub/operator/pkg/constants"
 	"github.com/stolostron/multicluster-global-hub/pkg/constants"
 	"github.com/stolostron/multicluster-global-hub/pkg/utils"
 )
@@ -305,7 +306,7 @@ func TestWithoutVolsyncMover(t *testing.T) {
 	other.SetKind("NetworkPolicy")
 	other.SetName(NetworkPolicyDefaultDenyAll)
 
-	filtered := withoutVolsyncMover([]*unstructured.Unstructured{mover, other})
+	filtered := withoutNetworkPolicy([]*unstructured.Unstructured{mover, other}, NetworkPolicyVolsyncMover)
 	require.Len(t, filtered, 1)
 	assert.Equal(t, NetworkPolicyDefaultDenyAll, filtered[0].GetName())
 }
@@ -505,7 +506,7 @@ func TestDeleteVolsyncMoverPolicy(t *testing.T) {
 
 	t.Run("missing policy", func(t *testing.T) {
 		r := reconcilerWithClient(fake.NewClientBuilder().WithScheme(scheme).Build())
-		require.NoError(t, r.deleteVolsyncMoverPolicy(ctx, namespace),
+		require.NoError(t, r.deleteManagedNetworkPolicy(ctx, namespace, NetworkPolicyVolsyncMover),
 			"a missing mover policy is already the desired state")
 	})
 
@@ -513,7 +514,7 @@ func TestDeleteVolsyncMoverPolicy(t *testing.T) {
 		foreign := ownedVolsyncMoverPolicy(namespace)
 		foreign.Labels = nil
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreign).Build()
-		require.NoError(t, reconcilerWithClient(c).deleteVolsyncMoverPolicy(ctx, namespace))
+		require.NoError(t, reconcilerWithClient(c).deleteManagedNetworkPolicy(ctx, namespace, NetworkPolicyVolsyncMover))
 
 		got := &networkingv1.NetworkPolicy{}
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(foreign), got),
@@ -523,7 +524,7 @@ func TestDeleteVolsyncMoverPolicy(t *testing.T) {
 	t.Run("owned policy is deleted", func(t *testing.T) {
 		owned := ownedVolsyncMoverPolicy(namespace)
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(owned).Build()
-		require.NoError(t, reconcilerWithClient(c).deleteVolsyncMoverPolicy(ctx, namespace))
+		require.NoError(t, reconcilerWithClient(c).deleteManagedNetworkPolicy(ctx, namespace, NetworkPolicyVolsyncMover))
 
 		err := c.Get(ctx, client.ObjectKeyFromObject(owned), &networkingv1.NetworkPolicy{})
 		assert.True(t, apierrors.IsNotFound(err),
@@ -542,7 +543,7 @@ func TestDeleteVolsyncMoverPolicy(t *testing.T) {
 				}, NetworkPolicyVolsyncMover)
 			},
 		}).Build()
-		require.NoError(t, reconcilerWithClient(c).deleteVolsyncMoverPolicy(ctx, namespace),
+		require.NoError(t, reconcilerWithClient(c).deleteManagedNetworkPolicy(ctx, namespace, NetworkPolicyVolsyncMover),
 			"a concurrent delete should not fail reconciliation")
 	})
 
@@ -554,7 +555,7 @@ func TestDeleteVolsyncMoverPolicy(t *testing.T) {
 				return errors.New("get failed")
 			},
 		}).Build()
-		err := reconcilerWithClient(c).deleteVolsyncMoverPolicy(ctx, namespace)
+		err := reconcilerWithClient(c).deleteManagedNetworkPolicy(ctx, namespace, NetworkPolicyVolsyncMover)
 		require.EqualError(t, err, "failed to get volsync-mover networkpolicy: get failed",
 			"lookup failures must be returned so reconciliation retries")
 	})
@@ -568,7 +569,7 @@ func TestDeleteVolsyncMoverPolicy(t *testing.T) {
 				return errors.New("delete failed")
 			},
 		}).Build()
-		err := reconcilerWithClient(c).deleteVolsyncMoverPolicy(ctx, namespace)
+		err := reconcilerWithClient(c).deleteManagedNetworkPolicy(ctx, namespace, NetworkPolicyVolsyncMover)
 		require.EqualError(t, err, "failed to delete volsync-mover networkpolicy: delete failed",
 			"delete failures must be returned so reconciliation retries")
 	})
@@ -588,7 +589,7 @@ func TestDeleteVolsyncMoverPolicy(t *testing.T) {
 				return c.Delete(ctx, obj, opts...)
 			},
 		}).Build()
-		require.NoError(t, reconcilerWithClient(c).deleteVolsyncMoverPolicy(ctx, namespace))
+		require.NoError(t, reconcilerWithClient(c).deleteManagedNetworkPolicy(ctx, namespace, NetworkPolicyVolsyncMover))
 	})
 
 	t.Run("delete conflict is returned", func(t *testing.T) {
@@ -603,7 +604,7 @@ func TestDeleteVolsyncMoverPolicy(t *testing.T) {
 				}, NetworkPolicyVolsyncMover, errors.New("replaced"))
 			},
 		}).Build()
-		err := reconcilerWithClient(c).deleteVolsyncMoverPolicy(ctx, namespace)
+		err := reconcilerWithClient(c).deleteManagedNetworkPolicy(ctx, namespace, NetworkPolicyVolsyncMover)
 		require.ErrorContains(t, err, "failed to delete volsync-mover networkpolicy")
 		assert.True(t, apierrors.IsConflict(err),
 			"a conflict must be returned so reconciliation repeats the ownership check")
@@ -676,5 +677,100 @@ func TestReconcileVolsyncGate(t *testing.T) {
 		_, err := r.Reconcile(ctx, ctrl.Request{})
 		require.ErrorContains(t, err, "in-memory discovery transport")
 		assert.NotContains(t, err.Error(), "failed to check whether volsync is installed")
+	})
+}
+
+func ownedCrunchyPolicy(namespace string) *networkingv1.NetworkPolicy {
+	np := ownedVolsyncMoverPolicy(namespace)
+	np.Name = NetworkPolicyCrunchyPostgres
+	np.UID = "crunchy-uid"
+	return np
+}
+
+func TestWithoutNetworkPolicyKeepsOthers(t *testing.T) {
+	crunchy := &unstructured.Unstructured{}
+	crunchy.SetKind("NetworkPolicy")
+	crunchy.SetName(NetworkPolicyCrunchyPostgres)
+	mover := &unstructured.Unstructured{}
+	mover.SetKind("NetworkPolicy")
+	mover.SetName(NetworkPolicyVolsyncMover)
+
+	filtered := withoutNetworkPolicy([]*unstructured.Unstructured{crunchy, mover}, NetworkPolicyCrunchyPostgres)
+	require.Len(t, filtered, 1)
+	assert.Equal(t, NetworkPolicyVolsyncMover, filtered[0].GetName())
+}
+
+func TestIsWatchedCrunchyNetworkPolicy(t *testing.T) {
+	np := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{
+		Name: NetworkPolicyCrunchyPostgres, Namespace: utils.GetDefaultNamespace(),
+	}}
+	assertPredicateAllEvents(t, networkPolicyPred, np, true)
+}
+
+// TestReconcileCrunchyGate checks the crunchy policy gate. The deploy step needs a real API server,
+// so Reconcile stops at the in-memory discovery transport after the gate has run. The policy
+// creation itself is covered by the integration test.
+func TestReconcileCrunchyGate(t *testing.T) {
+	ctx := context.Background()
+	scheme := volsyncTestScheme(t)
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	newMGH := func(crunchy bool) *v1alpha4.MulticlusterGlobalHub {
+		mgh := &v1alpha4.MulticlusterGlobalHub{
+			ObjectMeta: metav1.ObjectMeta{Name: "hub", Namespace: "gh"},
+		}
+		if crunchy {
+			mgh.Annotations = map[string]string{operatorconstants.AnnotationMGHInstallCrunchyOperator: "true"}
+		}
+		return mgh
+	}
+	reconcileWith := func(objs ...client.Object) client.Client {
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+		r := &NetworkPolicyReconciler{
+			Manager: &clientManager{
+				c: c,
+				config: &rest.Config{
+					Host: "https://example.invalid",
+					Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						return nil, errors.New("in-memory discovery transport")
+					}),
+				},
+				scheme: scheme,
+			},
+			kubeClient: &stubKubeClient{
+				discovery: &stubDiscovery{restClient: newVolsyncRESTClient(http.StatusNotFound, nil)},
+			},
+		}
+		_, err := r.Reconcile(ctx, ctrl.Request{})
+		require.ErrorContains(t, err, "in-memory discovery transport")
+		return c
+	}
+	exists := func(c client.Client) bool {
+		err := c.Get(ctx, types.NamespacedName{Name: NetworkPolicyCrunchyPostgres, Namespace: "gh"},
+			&networkingv1.NetworkPolicy{})
+		if apierrors.IsNotFound(err) {
+			return false
+		}
+		require.NoError(t, err)
+		return true
+	}
+
+	t.Run("annotation off deletes managed policy", func(t *testing.T) {
+		assert.False(t, exists(reconcileWith(newMGH(false), ownedCrunchyPolicy("gh"))))
+	})
+
+	t.Run("annotation off keeps unmanaged policy", func(t *testing.T) {
+		foreign := ownedCrunchyPolicy("gh")
+		foreign.Labels = nil
+		assert.True(t, exists(reconcileWith(newMGH(false), foreign)))
+	})
+
+	t.Run("annotation on keeps managed policy", func(t *testing.T) {
+		assert.True(t, exists(reconcileWith(newMGH(true), ownedCrunchyPolicy("gh"))))
+	})
+
+	t.Run("BYO storage secret deletes managed policy", func(t *testing.T) {
+		byo := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: constants.GHStorageSecretName, Namespace: "gh"}}
+		assert.False(t, exists(reconcileWith(newMGH(true), byo, ownedCrunchyPolicy("gh"))))
 	})
 }

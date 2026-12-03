@@ -251,6 +251,7 @@ func (r *InventoryReconciler) Reconcile(ctx context.Context,
 			PostgresCACert        string
 			PostgresDBName        string
 			PostgresName          string
+			CrunchyClusterName    string
 			Namespace             string
 			NodeSelector          map[string]string
 			Tolerations           []corev1.Toleration
@@ -272,6 +273,7 @@ func (r *InventoryReconciler) Reconcile(ctx context.Context,
 			PostgresDBName:        InventoryDatabaseName,
 			PostgresCACert:        base64.StdEncoding.EncodeToString(storageConn.CACert),
 			PostgresName:          config.COMPONENTS_POSTGRES_NAME,
+			CrunchyClusterName:    config.PostgresName,
 			Namespace:             mgh.Namespace,
 			NodeSelector:          mgh.Spec.NodeSelector,
 			Tolerations:           mgh.Spec.Tolerations,
