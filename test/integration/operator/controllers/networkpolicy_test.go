@@ -113,6 +113,48 @@ var _ = Describe("networkpolicy", Ordered, func() {
 		Expect(errors.IsNotFound(err)).To(BeTrue())
 	})
 
+	It("should manage the crunchy postgres networkpolicy by annotation", func() {
+		key := types.NamespacedName{Name: "multicluster-global-hub-crunchy-postgres", Namespace: mgh.Namespace}
+		// The running manager may reconcile concurrently, so a reconcile error
+		// (e.g. a conflict) is retried by Eventually rather than failing the spec.
+		reconcileNP := func(g Gomega) {
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: types.NamespacedName{Namespace: mgh.Namespace, Name: mgh.Name},
+			})
+			g.Expect(err).To(Succeed())
+		}
+		setAnnotation := func(value string) {
+			Expect(runtimeClient.Get(ctx, client.ObjectKeyFromObject(mgh), mgh)).To(Succeed())
+			if value == "" {
+				delete(mgh.Annotations, "mgh-install-crunchy-operator")
+			} else {
+				if mgh.Annotations == nil {
+					mgh.Annotations = map[string]string{}
+				}
+				mgh.Annotations["mgh-install-crunchy-operator"] = value
+			}
+			Expect(runtimeClient.Update(ctx, mgh)).To(Succeed())
+		}
+
+		// Absent without the annotation.
+		Expect(errors.IsNotFound(runtimeClient.Get(ctx, key, &networkingv1.NetworkPolicy{}))).To(BeTrue())
+
+		setAnnotation("true")
+		np := &networkingv1.NetworkPolicy{}
+		Eventually(func(g Gomega) {
+			reconcileNP(g)
+			g.Expect(runtimeClient.Get(ctx, key, np)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		Expect(np.Spec.PodSelector.MatchLabels).To(HaveKeyWithValue("postgres-operator.crunchydata.com/cluster", "postgres"))
+
+		setAnnotation("")
+		// The reconciler reads through the manager cache, which may lag the update.
+		Eventually(func(g Gomega) {
+			reconcileNP(g)
+			g.Expect(errors.IsNotFound(runtimeClient.Get(ctx, key, &networkingv1.NetworkPolicy{}))).To(BeTrue())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
 	It("should verify networkpolicy content", func() {
 		// Check default-deny-all policy content
 		np := &networkingv1.NetworkPolicy{}
