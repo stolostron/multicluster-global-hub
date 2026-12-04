@@ -63,9 +63,9 @@ jobs:
         uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1
 
       - name: Download operator-sdk
-        uses: drmendes/setup-k8s-operator-sdk@576d2bf133e6b89a808063375f56c892475627aa # v1.1.5
-        with:
-          version: "^1.34.1"
+        run: make -C operator operator-sdk
 
       - name: scorecard
-        run: cd operator && operator-sdk scorecard ./bundle/ --wait-time 120s
+        run: |
+          export PATH="${{ github.workspace }}/operator/bin:${PATH}"
+          cd operator && operator-sdk scorecard ./bundle/ --wait-time 120s
