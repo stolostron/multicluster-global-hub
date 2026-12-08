@@ -15,9 +15,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
+	workv1 "open-cluster-management.io/api/work/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/stolostron/multicluster-global-hub/agent/pkg/configs"
@@ -82,6 +84,48 @@ var _ = Describe("MigrationFromSyncer", Ordered, func() {
 		}
 		Expect(runtimeClient.Create(testCtx, bootstrapSecret)).Should(Succeed())
 
+		// The registering stage now pauses auto-import only after the rendered klusterlet
+		// work applied its migration payload, so seed the target credentials in the MCE
+		// namespace and the applied source work.
+		mceNamespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "multicluster-engine"}}
+		Expect(client.IgnoreAlreadyExists(runtimeClient.Create(testCtx, mceNamespace))).Should(Succeed())
+
+		targetBootstrap := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: testBootstrapName, Namespace: "multicluster-engine"},
+			Data:       map[string][]byte{"kubeconfig": []byte("test-kubeconfig-data")},
+		}
+		Expect(client.IgnoreAlreadyExists(runtimeClient.Create(testCtx, targetBootstrap))).Should(Succeed())
+
+		renderedSecret := &corev1.Secret{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+			ObjectMeta: metav1.ObjectMeta{Name: testBootstrapName, Namespace: "open-cluster-management-agent"},
+			Data:       map[string][]byte{"kubeconfig": []byte("test-kubeconfig-data")},
+		}
+		renderedSecretRaw, rawErr := json.Marshal(renderedSecret)
+		Expect(rawErr).NotTo(HaveOccurred())
+		klusterletManifest := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "operator.open-cluster-management.io/v1",
+			"kind":       "Klusterlet",
+			"metadata":   map[string]interface{}{"name": "klusterlet"},
+			"spec": map[string]interface{}{
+				"registrationConfiguration": map[string]interface{}{
+					"bootstrapKubeConfigs": map[string]interface{}{
+						"type": "LocalSecrets",
+						"localSecretsConfig": map[string]interface{}{
+							"kubeConfigSecrets": []interface{}{
+								map[string]interface{}{"name": testBootstrapName},
+							},
+						},
+					},
+					"featureGates": []interface{}{
+						map[string]interface{}{"feature": "MultipleHubs", "mode": "Enable"},
+					},
+				},
+			},
+		}}
+		klusterletManifestRaw, rawErr := json.Marshal(klusterletManifest.Object)
+		Expect(rawErr).NotTo(HaveOccurred())
+
 		multiclusterHub := &mchv1.MultiClusterHub{
 			ObjectMeta: metav1.ObjectMeta{Name: "multiclusterhub", Namespace: utils.GetDefaultNamespace()},
 			Status:     mchv1.MultiClusterHubStatus{CurrentVersion: "2.14.0"},
@@ -96,6 +140,28 @@ var _ = Describe("MigrationFromSyncer", Ordered, func() {
 			Spec:       addonv1.KlusterletAddonConfigSpec{ClusterName: testClusterName, ClusterNamespace: testClusterName},
 		}
 		Expect(runtimeClient.Create(testCtx, addonConfig)).Should(Succeed())
+
+		klusterletWork := &workv1.ManifestWork{
+			ObjectMeta: metav1.ObjectMeta{Name: testClusterName + "-klusterlet", Namespace: testClusterName},
+			Spec: workv1.ManifestWorkSpec{
+				Workload: workv1.ManifestsTemplate{
+					Manifests: []workv1.Manifest{
+						{RawExtension: runtime.RawExtension{Raw: renderedSecretRaw}},
+						{RawExtension: runtime.RawExtension{Raw: klusterletManifestRaw}},
+					},
+				},
+			},
+		}
+		Expect(runtimeClient.Create(testCtx, klusterletWork)).Should(Succeed())
+
+		klusterletWork.Status.Conditions = []metav1.Condition{{
+			Type:               string(workv1.WorkApplied),
+			Status:             metav1.ConditionTrue,
+			Reason:             "Applied",
+			ObservedGeneration: klusterletWork.Generation,
+			LastTransitionTime: metav1.Now(),
+		}}
+		Expect(runtimeClient.Status().Update(testCtx, klusterletWork)).Should(Succeed())
 
 		// Delete any existing configmap to ensure clean state before each test suite
 		_ = runtimeClient.Delete(ctx, &corev1.ConfigMap{
