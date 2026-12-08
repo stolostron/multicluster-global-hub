@@ -466,12 +466,16 @@ func (s *MigrationSourceSyncer) processResourceByType(
 		// Remove ManagedClusterClientConfigs from spec
 		unstructured.RemoveNestedField(resource.Object, "spec", "managedClusterClientConfigs")
 
-		// Remove migrating and klusterletconfig annotations from managed cluster
+		// Remove source-only migration annotations and keep auto-import paused on
+		// the target hub until target cleaning removes it.
 		annotations := resource.GetAnnotations()
-		if annotations != nil {
-			delete(annotations, constants.ManagedClusterMigrating)
-			delete(annotations, KlusterletConfigAnnotation)
+		if annotations == nil {
+			annotations = make(map[string]string)
 		}
+		delete(annotations, constants.ManagedClusterMigrating)
+		delete(annotations, migrationAppliedWorkAnnotation)
+		delete(annotations, KlusterletConfigAnnotation)
+		annotations[apiconstants.DisableAutoImportAnnotation] = ""
 		resource.SetAnnotations(annotations)
 	case "ClusterDeployment":
 		// Remove pause annotation from ClusterDeployment
@@ -535,6 +539,18 @@ func (m *MigrationSourceSyncer) initializing(ctx context.Context, source *migrat
 		return fmt.Errorf("bootstrap secret is nil when initializing")
 	}
 	bootstrapSecret := source.BootstrapSecret
+	// Do not remove a pre-existing DR/operator pause to make migration progress.
+	for _, cluster := range source.ManagedClusters {
+		mc := &clusterv1.ManagedCluster{}
+		if err := m.client.Get(ctx, client.ObjectKey{Name: cluster}, mc); err != nil {
+			return err
+		}
+		if _, paused := mc.Annotations[apiconstants.DisableAutoImportAnnotation]; paused {
+			if source.MigrationId == "" || !strings.HasPrefix(mc.Annotations[migrationAppliedWorkAnnotation], source.MigrationId+" ") {
+				return fmt.Errorf("cluster %s has an existing auto-import pause", cluster)
+			}
+		}
+	}
 	// ensure secret
 	currentBootstrapSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
 		Name:      bootstrapSecret.Name,
@@ -585,11 +601,8 @@ func (m *MigrationSourceSyncer) initializing(ctx context.Context, source *migrat
 			}
 			currentAnnotations[KlusterletConfigAnnotation] = klusterletConfig.GetName()
 			currentAnnotations[constants.ManagedClusterMigrating] = ""
-			// Disable auto-import to prevent the controller from generating kubeconfigs from both the source and
-			// target hubs, which could override the kubeconfigs used for switching hubs.
-			// code reference: https://github.com/stolostron/managedcluster-import-controller/blob/main/pkg/controller/
-			// autoimport/autoimport_controller.go#L97
-			currentAnnotations[apiconstants.DisableAutoImportAnnotation] = ""
+			// Leave auto-import enabled so the import controller can render and
+			// apply the target configuration. Registering pauses it after Applied.
 			mc.SetAnnotations(currentAnnotations)
 
 			err := m.client.Update(ctx, mc)
@@ -669,23 +682,29 @@ spec:
 func (m *MigrationSourceSyncer) registering(
 	ctx context.Context, migratingEvt *migration.MigrationSourceBundle,
 ) error {
+	c, err := m.latePauseClient()
+	if err != nil {
+		return err
+	}
+	if err := m.pauseAfterMigrationApplied(ctx, c, migratingEvt); err != nil {
+		return err
+	}
 	managedClusters := migratingEvt.ManagedClusters
 	// set the hub accept client into false to trigger the re-registering
 	for _, managedCluster := range managedClusters {
 		log.Debugf("updating managed cluster %s to set HubAcceptsClient as false", managedCluster)
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			mc := &clusterv1.ManagedCluster{}
-			if err := m.client.Get(ctx, types.NamespacedName{
-				Name: managedCluster,
-			}, mc); err != nil {
-				return err
+			// Use the same direct client as the pause so the read sees the latest resourceVersion.
+			if err := c.Get(ctx, types.NamespacedName{Name: managedCluster}, mc); err != nil {
+				return fmt.Errorf("read source cluster for cutover: %w", err)
 			}
 			if !mc.Spec.HubAcceptsClient {
 				return nil
 			}
 
 			mc.Spec.HubAcceptsClient = false
-			return m.client.Update(ctx, mc)
+			return c.Update(ctx, mc)
 		})
 		if err != nil {
 			return fmt.Errorf("failed to set HubAcceptsClient to false for managed cluster %s: %w", managedCluster, err)
@@ -837,38 +856,36 @@ func (s *MigrationSourceSyncer) rollbackInitializing(ctx context.Context,
 			continue
 		}
 
-		annotations := mc.GetAnnotations()
-		if annotations == nil {
-			log.Infof("no annotations found on managed cluster %s, skipping cleanup", managedCluster)
-			continue
-		}
-
-		// Check if migration annotations exist
-		_, hasMigrating := annotations[constants.ManagedClusterMigrating]
-		_, hasKlusterletConfig := annotations[KlusterletConfigAnnotation]
-		_, hasDisableAutoImport := annotations[apiconstants.DisableAutoImportAnnotation]
-
-		if !hasMigrating && !hasKlusterletConfig && !hasDisableAutoImport {
-			log.Infof("no migration annotations found on managed cluster %s, skipping cleanup", managedCluster)
-			continue
-		}
-
-		// Remove migration-related annotations
+		// Check ownership on the same version we update, including after conflicts.
+		cleaned := false
 		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latestCluster := &clusterv1.ManagedCluster{}
 			err := s.client.Get(ctx, types.NamespacedName{Name: managedCluster}, latestCluster)
 			if err != nil {
 				return err
 			}
-			latestAnnotations := latestCluster.GetAnnotations()
-			if latestAnnotations == nil {
-				return nil // No annotations to remove
+			annotations := latestCluster.GetAnnotations()
+			_, migrating := annotations[constants.ManagedClusterMigrating]
+			migrationID := migrationSourceHubEvent.MigrationId
+			ownsPause := migrationID != "" && strings.HasPrefix(annotations[migrationAppliedWorkAnnotation], migrationID+" ")
+			ownsConfig := migrating && annotations[KlusterletConfigAnnotation] == klusterletConfig.Name
+			if !ownsConfig && !ownsPause {
+				return nil
 			}
-			delete(latestAnnotations, constants.ManagedClusterMigrating)
-			delete(latestAnnotations, KlusterletConfigAnnotation)
-			delete(latestAnnotations, apiconstants.DisableAutoImportAnnotation)
-			latestCluster.SetAnnotations(latestAnnotations)
-			return s.client.Update(ctx, latestCluster)
+			if ownsConfig {
+				delete(annotations, constants.ManagedClusterMigrating)
+				delete(annotations, KlusterletConfigAnnotation)
+			}
+			if ownsPause {
+				delete(annotations, apiconstants.DisableAutoImportAnnotation)
+				delete(annotations, migrationAppliedWorkAnnotation)
+			}
+			latestCluster.SetAnnotations(annotations)
+			if err := s.client.Update(ctx, latestCluster); err != nil {
+				return err
+			}
+			cleaned = true
+			return nil
 		})
 		if err != nil {
 			s.clusterErrors[managedCluster] = fmt.Sprintf("failed to remove annotations from cluster %s: %v",
@@ -876,6 +893,9 @@ func (s *MigrationSourceSyncer) rollbackInitializing(ctx context.Context,
 			continue
 		}
 
+		if !cleaned {
+			continue
+		}
 		log.Infof("successfully removed migration annotations from managed cluster: %s", managedCluster)
 
 		// Remove pause annotation from ZTP resources
