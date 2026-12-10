@@ -1279,6 +1279,19 @@ func (s *MigrationSourceSyncer) collectReferencedResources(
 	secretNames := make(map[string]bool)    // Track unique secret names
 	configMapNames := make(map[string]bool) // Track unique configmap names
 
+	// Pre-populate with secrets and configmaps already collected in resourcesList
+	// (e.g. <cluster>-admin-kubeconfig, <cluster>-admin-password, <cluster>-metadata-json
+	// for assisted-installer / ZTP clusters) so referenced-resource collection does not
+	// emit duplicate entries when ClusterDeployment references those same names.
+	for _, resource := range resourcesList {
+		switch resource.GetKind() {
+		case "Secret":
+			secretNames[resource.GetName()] = true
+		case "ConfigMap":
+			configMapNames[resource.GetName()] = true
+		}
+	}
+
 	for _, resource := range resourcesList {
 		kind := resource.GetKind()
 
@@ -1341,7 +1354,39 @@ func (s *MigrationSourceSyncer) collectBareMetalHostSecrets(
 	return nil
 }
 
-// collectClusterDeploymentSecrets collects pull secret referenced by ClusterDeployment
+type clusterDeploymentSecretRefField struct {
+	description string
+	path        []string
+}
+
+var clusterDeploymentSecretRefFields = []clusterDeploymentSecretRefField{
+	{description: "pull secret", path: []string{"spec", "pullSecretRef", "name"}},
+	{description: "admin kubeconfig secret", path: []string{"spec", "clusterMetadata", "adminKubeconfigSecretRef", "name"}},
+	{description: "admin password secret", path: []string{"spec", "clusterMetadata", "adminPasswordSecretRef", "name"}},
+	{description: "metadata JSON secret", path: []string{"spec", "clusterMetadata", "metadataJSONSecretRef", "name"}},
+	{description: "install-config secret", path: []string{"spec", "provisioning", "installConfigSecretRef", "name"}},
+	{description: "SSH private key secret", path: []string{"spec", "provisioning", "sshPrivateKeySecretRef", "name"}},
+	{description: "manifests secret", path: []string{"spec", "provisioning", "manifestsSecretRef", "name"}},
+	{description: "bound service account signing key secret", path: []string{"spec", "boundServiceAccountSigningKeySecretRef", "name"}},
+	{description: "AWS credentials secret", path: []string{"spec", "platform", "aws", "credentialsSecretRef", "name"}},
+	{description: "Azure credentials secret", path: []string{"spec", "platform", "azure", "credentialsSecretRef", "name"}},
+	{description: "GCP credentials secret", path: []string{"spec", "platform", "gcp", "credentialsSecretRef", "name"}},
+	{description: "IBMCloud credentials secret", path: []string{"spec", "platform", "ibmcloud", "credentialsSecretRef", "name"}},
+	{description: "Nutanix credentials secret", path: []string{"spec", "platform", "nutanix", "credentialsSecretRef", "name"}},
+	{description: "Nutanix certificates secret", path: []string{"spec", "platform", "nutanix", "certificatesSecretRef", "name"}},
+	{description: "OpenStack credentials secret", path: []string{"spec", "platform", "openstack", "credentialsSecretRef", "name"}},
+	{description: "OpenStack certificates secret", path: []string{"spec", "platform", "openstack", "certificatesSecretRef", "name"}},
+	{description: "oVirt credentials secret", path: []string{"spec", "platform", "ovirt", "credentialsSecretRef", "name"}},
+	{description: "oVirt certificates secret", path: []string{"spec", "platform", "ovirt", "certificatesSecretRef", "name"}},
+	{description: "vSphere credentials secret", path: []string{"spec", "platform", "vsphere", "credentialsSecretRef", "name"}},
+	{description: "vSphere certificates secret", path: []string{"spec", "platform", "vsphere", "certificatesSecretRef", "name"}},
+	{description: "BareMetal libvirt SSH key secret", path: []string{"spec", "platform", "baremetal", "libvirtSSHPrivateKeySecretRef", "name"}},
+}
+
+// collectClusterDeploymentSecrets collects secrets referenced by ClusterDeployment
+// (pull secret, admin kubeconfig/password/metadata, provisioning, and platform credentials)
+// so both Hive-provisioned (provision-suffixed names) and assisted-installer/ZTP clusters
+// migrate their referenced secrets cleanly.
 func (s *MigrationSourceSyncer) collectClusterDeploymentSecrets(
 	ctx context.Context,
 	clusterName string,
@@ -1349,29 +1394,33 @@ func (s *MigrationSourceSyncer) collectClusterDeploymentSecrets(
 	secretNames map[string]bool,
 	referencedResources *[]unstructured.Unstructured,
 ) error {
-	pullSecretName, found, err := unstructured.NestedString(
-		resource.Object, "spec", "pullSecretRef", "name",
-	)
-	if err != nil {
-		return fmt.Errorf("failed to get pullSecretRef: %w", err)
-	}
-	if !found || pullSecretName == "" {
-		return nil
-	}
+	for _, field := range clusterDeploymentSecretRefFields {
+		secretName, found, err := unstructured.NestedString(resource.Object, field.path...)
+		if err != nil {
+			log.Warnf("failed to get %s ref from ClusterDeployment %s: %v",
+				field.description, resource.GetName(), err)
+			continue
+		}
+		if !found || secretName == "" {
+			continue
+		}
 
-	if secretNames[pullSecretName] {
-		return nil
-	}
+		if secretNames[secretName] {
+			continue
+		}
 
-	secret, err := s.getSecret(ctx, clusterName, pullSecretName)
-	if err != nil {
-		return fmt.Errorf("failed to get pull secret %s: %w", pullSecretName, err)
-	}
-	if secret != nil {
-		*referencedResources = append(*referencedResources, *secret)
-		secretNames[pullSecretName] = true
-		log.Infof("collected pull secret %s for ClusterDeployment %s",
-			pullSecretName, resource.GetName())
+		secret, err := s.getSecret(ctx, clusterName, secretName)
+		if err != nil {
+			log.Warnf("failed to get %s %s for ClusterDeployment %s: %v",
+				field.description, secretName, resource.GetName(), err)
+			continue
+		}
+		if secret != nil {
+			*referencedResources = append(*referencedResources, *secret)
+			secretNames[secretName] = true
+			log.Infof("collected %s %s for ClusterDeployment %s",
+				field.description, secretName, resource.GetName())
+		}
 	}
 
 	return nil
