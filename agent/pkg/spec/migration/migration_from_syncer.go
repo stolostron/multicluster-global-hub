@@ -471,6 +471,8 @@ func (s *MigrationSourceSyncer) processResourceByType(
 		if annotations != nil {
 			delete(annotations, constants.ManagedClusterMigrating)
 			delete(annotations, KlusterletConfigAnnotation)
+			delete(annotations, migrationWindowOptIn)
+			delete(annotations, migrationWindowRequest)
 		}
 		resource.SetAnnotations(annotations)
 	case "ClusterDeployment":
@@ -546,7 +548,12 @@ func (m *MigrationSourceSyncer) initializing(ctx context.Context, source *migrat
 	// On ACM 2.17+ and ACM 5+, the import controller preserves existing klusterlet
 	// works under disable-auto-import. Preflight every cluster before any mutation.
 	mutateSourceWork := sourceWorkMutationSupported(version)
+	type pendingWindow struct{ cluster, request, klusterlet string }
+	var pending []pendingWindow
 	if mutateSourceWork {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, remainingExpireTime(expireTimeFromContext(ctx)))
+		defer cancel()
 		if bootstrapSecret.Name != bootstrapSecretNamePrefix+source.ToHub ||
 			bootstrapSecret.Namespace != "multicluster-engine" ||
 			len(bootstrapSecret.Data["kubeconfig"]) == 0 {
@@ -647,11 +654,19 @@ func (m *MigrationSourceSyncer) initializing(ctx context.Context, source *migrat
 			if err := m.requestMigrationWindow(ctx, managedCluster, encodedReq); err != nil {
 				return fmt.Errorf("failed to request migration window for cluster %s: %w", managedCluster, err)
 			}
-			if err := m.waitForMigrationWindowActive(ctx, managedCluster, encodedReq, currentBootstrapSecret.Name, klusterletName); err != nil {
+			pending = append(pending, pendingWindow{managedCluster, encodedReq, klusterletName})
+		}
+	}
+	// All requests are visible to MIC before the first wait. A slow cluster
+	// consumes the batch budget, not a fresh minute per cluster.
+	if len(pending) > 0 {
+		ackCtx, cancel := context.WithTimeout(ctx, windowAckTimeout)
+		defer cancel()
+		for _, w := range pending {
+			if err := m.waitForMigrationWindowActive(ackCtx, w.cluster, w.request, currentBootstrapSecret.Name, w.klusterlet); err != nil {
 				return err
 			}
 		}
-
 	}
 	return nil
 }
@@ -713,6 +728,8 @@ spec:
 func (m *MigrationSourceSyncer) registering(
 	ctx context.Context, migratingEvt *migration.MigrationSourceBundle,
 ) error {
+	ctx, cancel := context.WithTimeout(ctx, remainingExpireTime(expireTimeFromContext(ctx)))
+	defer cancel()
 	mch, err := utils.ListMCH(ctx, m.client)
 	if err != nil {
 		return err

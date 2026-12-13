@@ -295,6 +295,59 @@ func TestInitializingPreparesPayloadThenRequestsScopedWindowAndRegisteringCloses
 	require.True(t, sourceWorkAllReadOnly(finalWork))
 }
 
+func TestBootstrapReferencePrioritySurvivesRetry(t *testing.T) {
+	kl := &unstructured.Unstructured{Object: map[string]interface{}{}}
+	path := []string{"spec", "registrationConfiguration", "bootstrapKubeConfigs", "localSecretsConfig", "kubeConfigSecrets"}
+	ref := func(name string) interface{} { return map[string]interface{}{"name": name} }
+	initial := []interface{}{ref(currentHubBootstrapKubeconfigName), ref("other-1"), ref("target"), ref("other-2"), ref("target")}
+	require.NoError(t, unstructured.SetNestedSlice(kl.Object, initial, path...), "seed pre-existing references")
+	for i := 0; i < 2; i++ {
+		require.NoError(t, applyMigrationRegistrationConfig(kl, "target"), "prepare registration on attempt %d", i+1)
+		refs, _, err := unstructured.NestedSlice(kl.Object, path...)
+		require.NoError(t, err, "read prepared references")
+		require.Equal(t, []interface{}{ref("target"), ref("other-1"), ref("other-2"), ref(currentHubBootstrapKubeconfigName)}, refs, "preserve fallback order without duplicates")
+	}
+}
+
+func TestInvalidSourceCredentialRejectsBatchBeforeFirstWrite(t *testing.T) {
+	for _, bad := range []string{"missing", "invalid-base64"} {
+		t.Run(bad, func(t *testing.T) {
+			work := newTestKlusterletWork("two", "uid-two")
+			if bad == "missing" {
+				work.Spec.Workload.Manifests = work.Spec.Workload.Manifests[:2]
+			} else {
+				work.Spec.Workload.Manifests[2].Raw = []byte(`{"apiVersion":"v1","kind":"Secret","metadata":{"name":"bootstrap-hub-kubeconfig","namespace":"open-cluster-management-agent"},"data":{"kubeconfig":"%%%"}}`)
+			}
+			c := fake.NewClientBuilder().WithScheme(configs.GetRuntimeScheme()).WithObjects(newTestMCH("5.0.0"),
+				newTestCluster("one"), newTestCluster("two"), newTestKlusterletWork("one", "uid-one"), work).Build()
+			s := &MigrationSourceSyncer{client: c}
+			secret := newTestBootstrapSecret("hub2")
+			err := s.initializing(context.Background(), &migration.MigrationSourceBundle{MigrationId: "batch", ToHub: "hub2", ManagedClusters: []string{"one", "two"}, BootstrapSecret: secret})
+			require.ErrorContains(t, err, "source work preflight failed", "reject the second work during preflight")
+			err = c.Get(context.Background(), client.ObjectKeyFromObject(secret), &corev1.Secret{})
+			require.True(t, apierrors.IsNotFound(err), "no shared Secret should have been created")
+		})
+	}
+}
+
+func TestBatchRequestsPublishedBeforeWaitingForAcknowledgement(t *testing.T) {
+	ctx := context.Background()
+	c := fake.NewClientBuilder().WithScheme(configs.GetRuntimeScheme()).WithObjects(newTestMCH("5.0.0"),
+		newTestCluster("one"), newTestCluster("two"), newTestKlusterletWork("one", "uid-one"), newTestKlusterletWork("two", "uid-two")).Build()
+	s := &MigrationSourceSyncer{client: c}
+	evt := &migration.MigrationSourceBundle{MigrationId: "batch", ToHub: "hub2", ManagedClusters: []string{"one", "two"}, BootstrapSecret: newTestBootstrapSecret("hub2")}
+	// Neither request is acknowledged. An event expiry (not a parent context
+	// deadline) must interrupt the wait, with both requests already published.
+	err := s.initializing(withExpireTime(ctx, time.Now().Add(1500*time.Millisecond)), evt)
+	require.ErrorContains(t, err, "acknowledge", "missing acknowledgements must fail the batch")
+	for _, cluster := range evt.ManagedClusters {
+		mc := &clusterv1.ManagedCluster{}
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Name: cluster}, mc), "read cluster %s", cluster)
+		require.NotEmpty(t, mc.Annotations[migrationWindowRequest], "request for %s must already exist", cluster)
+		require.True(t, mc.Spec.HubAcceptsClient, "unacknowledged cluster %s must not cut over", cluster)
+	}
+}
+
 func TestInitializingFailsWhenControllerDoesNotAcknowledgeWindow(t *testing.T) {
 	scheme := configs.GetRuntimeScheme()
 	// No controller interceptor: simulates an ACM 5.0 hub whose import controller does not support #1465.

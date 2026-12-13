@@ -4,9 +4,9 @@
 package migration
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -212,6 +212,21 @@ func secretManifestIndex(objs []*unstructured.Unstructured, name string) int {
 	return -1
 }
 
+func sourceCredential(objs []*unstructured.Unstructured) (string, error) {
+	i := secretManifestIndex(objs, sourceBootstrapKubeconfigName)
+	if i < 0 {
+		return "", fmt.Errorf("source work is missing %s", sourceBootstrapKubeconfigName)
+	}
+	s, _, err := unstructured.NestedString(objs[i].Object, "data", "kubeconfig")
+	if err != nil {
+		return "", fmt.Errorf("read source bootstrap credential: %w", err)
+	}
+	if data, err := base64.StdEncoding.DecodeString(s); err != nil || len(data) == 0 {
+		return "", fmt.Errorf("source work has no usable %s credential", sourceBootstrapKubeconfigName)
+	}
+	return s, nil
+}
+
 // validateMigrationSourceWorks preflights every cluster in the batch before any
 // cluster/secret mutation so one incompatible work never leaves a partial batch.
 func (s *MigrationSourceSyncer) validateMigrationSourceWorks(
@@ -239,7 +254,11 @@ func (s *MigrationSourceSyncer) validateMigrationSourceWorks(
 				continue
 			}
 		}
-		if _, _, err := decodeSourceWork(work); err != nil {
+		objs, _, err := decodeSourceWork(work)
+		if err == nil {
+			_, err = sourceCredential(objs)
+		}
+		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", cluster, err))
 		}
 	}
@@ -275,13 +294,9 @@ func (s *MigrationSourceSyncer) prepareMigrationSourceWork(
 
 		// The klusterlet can only abandon the source hub if its current-hub
 		// bootstrap kubeconfig is part of the payload; require the source secret.
-		currentHubIdx := secretManifestIndex(objs, sourceBootstrapKubeconfigName)
-		if currentHubIdx < 0 {
-			return fmt.Errorf("source work is missing %s", sourceBootstrapKubeconfigName)
-		}
-		currentHubKubeconfig, _, err := unstructured.NestedString(objs[currentHubIdx].Object, "data", "kubeconfig")
-		if err != nil || currentHubKubeconfig == "" {
-			return fmt.Errorf("source work has no usable %s credential", sourceBootstrapKubeconfigName)
+		currentHubKubeconfig, err := sourceCredential(objs)
+		if err != nil {
+			return err
 		}
 
 		if work.Annotations == nil {
@@ -343,10 +358,6 @@ func (s *MigrationSourceSyncer) prepareMigrationSourceWork(
 		// Provide the current-hub credential the MultipleHubs strategy expects, so the
 		// klusterlet can fall back to the target hub once the source hub stops
 		// accepting the spoke. Copy the source credential rather than inventing one.
-		rawCurrentHub, err := base64.StdEncoding.DecodeString(currentHubKubeconfig)
-		if err != nil {
-			return fmt.Errorf("decode %s credential: %w", sourceBootstrapKubeconfigName, err)
-		}
 		currentHubObj := &unstructured.Unstructured{Object: map[string]interface{}{
 			"apiVersion": "v1",
 			"kind":       "Secret",
@@ -356,7 +367,7 @@ func (s *MigrationSourceSyncer) prepareMigrationSourceWork(
 			},
 			"type": "Opaque",
 			"data": map[string]interface{}{
-				"kubeconfig": base64.StdEncoding.EncodeToString(rawCurrentHub),
+				"kubeconfig": currentHubKubeconfig,
 			},
 		}}
 		currentHubRaw, err := json.Marshal(currentHubObj.Object)
@@ -399,7 +410,10 @@ func applyMigrationRegistrationConfig(klObj *unstructured.Unstructured, bootstra
 	}
 
 	// Ensure MultipleHubs feature gate is enabled.
-	gates, _, _ := unstructured.NestedSlice(reg, "featureGates")
+	gates, _, err := unstructured.NestedSlice(reg, "featureGates")
+	if err != nil {
+		return fmt.Errorf("read registrationConfiguration.featureGates: %w", err)
+	}
 	updatedGate := false
 	for i, g := range gates {
 		if m, ok := g.(map[string]interface{}); ok && m["feature"] == "MultipleHubs" {
@@ -417,39 +431,36 @@ func applyMigrationRegistrationConfig(klObj *unstructured.Unstructured, bootstra
 	reg["featureGates"] = gates
 
 	// Ensure bootstrapKubeConfigs uses LocalSecrets referencing bootstrapSecretName.
-	bk, _, _ := unstructured.NestedMap(reg, "bootstrapKubeConfigs")
+	bk, _, err := unstructured.NestedMap(reg, "bootstrapKubeConfigs")
+	if err != nil {
+		return fmt.Errorf("read bootstrapKubeConfigs: %w", err)
+	}
 	if bk == nil {
 		bk = map[string]interface{}{}
 	}
 	bk["type"] = "LocalSecrets"
-	lsc, _, _ := unstructured.NestedMap(bk, "localSecretsConfig")
+	lsc, _, err := unstructured.NestedMap(bk, "localSecretsConfig")
+	if err != nil {
+		return fmt.Errorf("read localSecretsConfig: %w", err)
+	}
 	if lsc == nil {
 		lsc = map[string]interface{}{}
 	}
-	refs, _, _ := unstructured.NestedSlice(lsc, "kubeConfigSecrets")
-	hasRef := false
-	for _, r := range refs {
-		if m, ok := r.(map[string]interface{}); ok && m["name"] == bootstrapSecretName {
-			hasRef = true
-			break
+	refs, _, err := unstructured.NestedSlice(lsc, "kubeConfigSecrets")
+	if err != nil {
+		return fmt.Errorf("read kubeConfigSecrets: %w", err)
+	}
+	ordered := []interface{}{map[string]interface{}{"name": bootstrapSecretName}}
+	for _, ref := range refs {
+		m, ok := ref.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("invalid kubeConfigSecrets entry: expected an object")
+		}
+		if m["name"] != bootstrapSecretName && m["name"] != currentHubBootstrapKubeconfigName {
+			ordered = append(ordered, ref)
 		}
 	}
-	if !hasRef {
-		refs = append(refs, map[string]interface{}{"name": bootstrapSecretName})
-	}
-	// Append the current-hub credential last: the klusterlet tries the target first
-	// and only falls back to the hub it is currently registered with.
-	currentHubPresent := false
-	for _, r := range refs {
-		if m, ok := r.(map[string]interface{}); ok && m["name"] == currentHubBootstrapKubeconfigName {
-			currentHubPresent = true
-			break
-		}
-	}
-	if !currentHubPresent {
-		refs = append(refs, map[string]interface{}{"name": currentHubBootstrapKubeconfigName})
-	}
-	lsc["kubeConfigSecrets"] = refs
+	lsc["kubeConfigSecrets"] = append(ordered, map[string]interface{}{"name": currentHubBootstrapKubeconfigName})
 	bk["localSecretsConfig"] = lsc
 	reg["bootstrapKubeConfigs"] = bk
 
@@ -558,7 +569,7 @@ func (s *MigrationSourceSyncer) checkMigrationSourceWorkApplied(
 	}
 	b64, _, _ := unstructured.NestedString(objs[sIdx].Object, "data", "kubeconfig")
 	decoded, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil || !bytes.Equal(decoded, secret.Data["kubeconfig"]) {
+	if err != nil || subtle.ConstantTimeCompare(decoded, secret.Data["kubeconfig"]) != 1 {
 		return 0, false, fmt.Errorf("bootstrap secret kubeconfig in klusterlet work does not match target")
 	}
 	if !sourceWorkTargetsWritable(work, secret.Name, objs[klIdx].GetName()) {
