@@ -227,6 +227,15 @@ var _ = Describe("MigrationFromSyncer", Ordered, func() {
 		})
 
 		It("should registering: set HubAcceptsClient to false for clusters", func() {
+			By("Recording the legacy mode normally written by initialization")
+			mc := &clusterv1.ManagedCluster{}
+			Expect(runtimeClient.Get(testCtx, types.NamespacedName{Name: testClusterName}, mc)).To(Succeed())
+			if mc.Annotations == nil {
+				mc.Annotations = map[string]string{}
+			}
+			mc.Annotations["global-hub.open-cluster-management.io/source-migration-mode"] = "legacy:" + testMigrationID
+			Expect(runtimeClient.Update(testCtx, mc)).To(Succeed())
+
 			By("Creating migration event for registering stage")
 			event := createMigrationFromEvent(testMigrationID, migrationv1alpha1.PhaseRegistering, testFromHub, testToHub, []string{testClusterName})
 			event.DataEncoded, _ = json.Marshal(&migration.MigrationSourceBundle{
