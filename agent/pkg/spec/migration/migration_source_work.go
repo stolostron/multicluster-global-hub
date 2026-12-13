@@ -53,6 +53,7 @@ type sourceWorkBaseline struct {
 	MigrationID         string          `json:"migrationID"`
 	BootstrapSecretName string          `json:"bootstrapSecretName"`
 	SecretExisted       bool            `json:"secretExisted"`
+	KubeconfigAbsent    bool            `json:"kubeconfigAbsent,omitempty"`
 	OriginalKubeconfig  string          `json:"originalKubeconfig,omitempty"`
 	FeatureGates        json.RawMessage `json:"featureGates,omitempty"`
 	BootstrapKubeConfig json.RawMessage `json:"bootstrapKubeConfigs,omitempty"`
@@ -162,6 +163,8 @@ func sourceWorkTargetsWritable(work *workv1.ManifestWork, bootstrapSecret, klust
 	}
 	return secretFound && klusterletFound
 }
+
+const appliedRequestKey = "global-hub.open-cluster-management.io/migration-applied-request"
 
 func sourceWorkAppliedValue(migrationID string, generation int64) string {
 	return fmt.Sprintf("%s %d", migrationID, generation)
@@ -311,16 +314,26 @@ func (s *MigrationSourceSyncer) prepareMigrationSourceWork(
 			}
 			if sIdx := secretManifestIndex(objs, secret.Name); sIdx >= 0 {
 				base.SecretExisted = true
-				if orig, _, err := unstructured.NestedString(objs[sIdx].Object, "data", "kubeconfig"); err == nil {
-					base.OriginalKubeconfig = orig
+				orig, found, err := unstructured.NestedString(objs[sIdx].Object, "data", "kubeconfig")
+				if err != nil {
+					return fmt.Errorf("read target Secret kubeconfig: %w", err)
 				}
+				base.OriginalKubeconfig, base.KubeconfigAbsent = orig, !found
 			}
-			if reg, found, _ := unstructured.NestedMap(klObj.Object, "spec", "registrationConfiguration"); found {
+			if reg, found, err := unstructured.NestedMap(klObj.Object, "spec", "registrationConfiguration"); err != nil {
+				return fmt.Errorf("capture registrationConfiguration: %w", err)
+			} else if found {
 				if fg, ok := reg["featureGates"]; ok {
-					base.FeatureGates, _ = json.Marshal(fg)
+					base.FeatureGates, err = json.Marshal(fg)
+					if err != nil {
+						return fmt.Errorf("capture featureGates: %w", err)
+					}
 				}
 				if bk, ok := reg["bootstrapKubeConfigs"]; ok {
-					base.BootstrapKubeConfig, _ = json.Marshal(bk)
+					base.BootstrapKubeConfig, err = json.Marshal(bk)
+					if err != nil {
+						return fmt.Errorf("capture bootstrapKubeConfigs: %w", err)
+					}
 				}
 			}
 			rawBase, err := json.Marshal(base)
@@ -349,6 +362,13 @@ func (s *MigrationSourceSyncer) prepareMigrationSourceWork(
 			return fmt.Errorf("encode bootstrap secret manifest: %w", err)
 		}
 		if sIdx := secretManifestIndex(objs, secret.Name); sIdx >= 0 {
+			if err := unstructured.SetNestedField(objs[sIdx].Object, encodedKubeconfig, "data", "kubeconfig"); err != nil {
+				return fmt.Errorf("update target Secret: %w", err)
+			}
+			secretRaw, err = json.Marshal(objs[sIdx].Object)
+			if err != nil {
+				return fmt.Errorf("encode existing target Secret: %w", err)
+			}
 			work.Spec.Workload.Manifests[sIdx].Raw = secretRaw
 		} else {
 			work.Spec.Workload.Manifests = append(work.Spec.Workload.Manifests, workv1.Manifest{})
@@ -537,7 +557,13 @@ func (s *MigrationSourceSyncer) checkMigrationSourceWorkApplied(
 	// is closed and ReadOnly, accept without requiring an open window.
 	if appliedGen, ok := sourceWorkAppliedGeneration(work, event.MigrationId); ok {
 		applied := meta.FindStatusCondition(work.Status.Conditions, workv1.WorkApplied)
-		if applied != nil && applied.Status == metav1.ConditionTrue && applied.ObservedGeneration >= appliedGen &&
+		closed := work.Annotations[migrationWindowClosed]
+		req, ok := parseMigrationWorkRequest(closed)
+		digest, err := workloadDigest(work)
+		if err != nil {
+			return 0, false, err
+		}
+		if ok && closed == work.Annotations[appliedRequestKey] && req.MigrationID == event.MigrationId && req.WorkUID == string(work.UID) && req.PayloadSHA256 == digest && applied != nil && applied.Status == metav1.ConditionTrue && applied.ObservedGeneration >= appliedGen &&
 			work.Annotations[migrationWindowActive] == "" && sourceWorkAllReadOnly(work) {
 			return appliedGen, true, nil
 		}
@@ -654,6 +680,16 @@ func (s *MigrationSourceSyncer) recordMigrationSourceWorksApplied(
 			if work.Annotations[migrationWorkAppliedAnnotation] == want {
 				return nil
 			}
+			raw := work.Annotations[migrationWindowActive]
+			req, ok := parseMigrationWorkRequest(raw)
+			digest, err := workloadDigest(work)
+			if err != nil {
+				return err
+			}
+			if !ok || req.MigrationID != event.MigrationId || req.WorkUID != string(work.UID) || req.PayloadSHA256 != digest || work.Generation != appliedGens[cluster] {
+				return fmt.Errorf("work changed since Applied observation")
+			}
+			work.Annotations[appliedRequestKey] = raw
 			work.Annotations[migrationWorkAppliedAnnotation] = want
 			return apiClient.Update(ctx, work)
 		}); err != nil {
@@ -666,7 +702,7 @@ func (s *MigrationSourceSyncer) recordMigrationSourceWorksApplied(
 // closeMigrationWindows removes opt-in while retaining migration-work-request until
 // the import controller acknowledges closure and restores ReadOnly, then removes the request.
 func (s *MigrationSourceSyncer) closeMigrationWindows(
-	ctx context.Context, clusters []string, alreadyClosed map[string]bool,
+	ctx context.Context, clusters []string, alreadyClosed map[string]bool, migrationID, rollbackRequest string,
 ) error {
 	apiClient, err := s.migrationSourceClient()
 	if err != nil {
@@ -674,6 +710,18 @@ func (s *MigrationSourceSyncer) closeMigrationWindows(
 	}
 	expectedReq := map[string]string{}
 	for _, cluster := range clusters {
+		req := rollbackRequest
+		if req == "" {
+			work := &workv1.ManifestWork{}
+			if err := apiClient.Get(ctx, sourceWorkKey(cluster), work); err != nil {
+				return err
+			}
+			req = work.Annotations[appliedRequestKey]
+		}
+		if !ownedByMigration(req, migrationID) {
+			return fmt.Errorf("unowned closure request for %s", cluster)
+		}
+		expectedReq[cluster] = req
 		if alreadyClosed[cluster] {
 			continue
 		}
@@ -682,10 +730,10 @@ func (s *MigrationSourceSyncer) closeMigrationWindows(
 			if err := apiClient.Get(ctx, types.NamespacedName{Name: cluster}, mc); err != nil {
 				return err
 			}
-			if mc.Annotations != nil {
-				expectedReq[cluster] = mc.Annotations[migrationWindowRequest]
-				delete(mc.Annotations, migrationWindowOptIn)
+			if mc.Annotations[migrationWindowRequest] != req {
+				return fmt.Errorf("migration request changed on %s", cluster)
 			}
+			delete(mc.Annotations, migrationWindowOptIn)
 			return apiClient.Update(ctx, mc)
 		}); err != nil {
 			return fmt.Errorf("remove migration opt-in for cluster %s: %w", cluster, err)
@@ -702,7 +750,7 @@ func (s *MigrationSourceSyncer) closeMigrationWindows(
 		if alreadyClosed[cluster] {
 			// Still clean any lingering window annotations left by a prior crash/retry
 			// after the work was already closed and ReadOnly.
-			if err := s.cleanMigrationWindowAnnotations(ctx, apiClient, cluster); err != nil {
+			if err := s.cleanMigrationWindowAnnotations(ctx, apiClient, cluster, expectedReq[cluster]); err != nil {
 				return fmt.Errorf("clean migration window annotations for cluster %s: %w", cluster, err)
 			}
 			continue
@@ -724,7 +772,7 @@ func (s *MigrationSourceSyncer) closeMigrationWindows(
 			return fmt.Errorf("failed while waiting for ReadOnly closure on cluster %s: %w", cluster, err)
 		}
 		// Closure acknowledged and ReadOnly restored: safe to remove the request annotation.
-		if err := s.cleanMigrationWindowAnnotations(ctx, apiClient, cluster); err != nil {
+		if err := s.cleanMigrationWindowAnnotations(ctx, apiClient, cluster, req); err != nil {
 			return fmt.Errorf("clean migration request annotation for cluster %s: %w", cluster, err)
 		}
 	}
@@ -732,7 +780,7 @@ func (s *MigrationSourceSyncer) closeMigrationWindows(
 }
 
 func (s *MigrationSourceSyncer) cleanMigrationWindowAnnotations(
-	ctx context.Context, apiClient client.Client, cluster string,
+	ctx context.Context, apiClient client.Client, cluster, expected string,
 ) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		mc := &clusterv1.ManagedCluster{}
@@ -746,6 +794,9 @@ func (s *MigrationSourceSyncer) cleanMigrationWindowAnnotations(
 		_, hasReq := mc.Annotations[migrationWindowRequest]
 		if !hasOptIn && !hasReq {
 			return nil
+		}
+		if mc.Annotations[migrationWindowRequest] != expected || hasOptIn {
+			return fmt.Errorf("replacement migration request on %s", cluster)
 		}
 		delete(mc.Annotations, migrationWindowOptIn)
 		delete(mc.Annotations, migrationWindowRequest)
@@ -770,8 +821,12 @@ func (s *MigrationSourceSyncer) restoreMigrationSourceWork(
 		}
 		return err
 	}
-	if existing.Annotations[migrationWindowActive] != "" {
-		if err := s.closeMigrationWindows(ctx, []string{cluster}, map[string]bool{}); err != nil {
+	if active := existing.Annotations[migrationWindowActive]; active != "" {
+		var base sourceWorkBaseline
+		if json.Unmarshal([]byte(existing.Annotations[migrationWorkBaselineAnnotation]), &base) != nil || base.MigrationID != event.MigrationId || !ownedByMigration(active, event.MigrationId) {
+			return fmt.Errorf("foreign or missing rollback ownership on %s", cluster)
+		}
+		if err := s.closeMigrationWindows(ctx, []string{cluster}, map[string]bool{}, event.MigrationId, active); err != nil {
 			return fmt.Errorf("close active migration window before restoring cluster %s: %w", cluster, err)
 		}
 	}
@@ -791,8 +846,8 @@ func (s *MigrationSourceSyncer) restoreMigrationSourceWork(
 		if err := json.Unmarshal([]byte(rawBase), &base); err != nil {
 			return fmt.Errorf("decode migration baseline for cluster %s: %w", cluster, err)
 		}
-		if base.MigrationID != "" && event.MigrationId != "" && base.MigrationID != event.MigrationId {
-			return nil
+		if base.MigrationID != event.MigrationId || work.UID != existing.UID || work.Annotations[migrationWindowActive] != "" {
+			return fmt.Errorf("rollback ownership changed on %s", cluster)
 		}
 
 		objs, klIdx, err := decodeSourceWork(work)
@@ -800,7 +855,16 @@ func (s *MigrationSourceSyncer) restoreMigrationSourceWork(
 			return err
 		}
 		klObj := objs[klIdx]
-		if reg, found, _ := unstructured.NestedMap(klObj.Object, "spec", "registrationConfiguration"); found {
+		// Validate the live nested types on a copy before replacing fields or consuming the baseline.
+		if err := applyMigrationRegistrationConfig(klObj.DeepCopy(), base.BootstrapSecretName); err != nil {
+			return fmt.Errorf("validate registration before restoration: %w", err)
+		}
+		if reg, _, err := unstructured.NestedMap(klObj.Object, "spec", "registrationConfiguration"); err != nil {
+			return fmt.Errorf("restore registrationConfiguration: %w", err)
+		} else {
+			if reg == nil {
+				reg = map[string]interface{}{}
+			}
 			if err := restoreRawField(reg, "featureGates", base.FeatureGates); err != nil {
 				return err
 			}
@@ -833,7 +897,11 @@ func (s *MigrationSourceSyncer) restoreMigrationSourceWork(
 		if base.BootstrapSecretName != "" {
 			if sIdx := secretManifestIndex(objs, base.BootstrapSecretName); sIdx >= 0 {
 				if base.SecretExisted {
-					_ = unstructured.SetNestedField(objs[sIdx].Object, base.OriginalKubeconfig, "data", "kubeconfig")
+					if base.KubeconfigAbsent {
+						unstructured.RemoveNestedField(objs[sIdx].Object, "data", "kubeconfig")
+					} else if err := unstructured.SetNestedField(objs[sIdx].Object, base.OriginalKubeconfig, "data", "kubeconfig"); err != nil {
+						return fmt.Errorf("restore target Secret: %w", err)
+					}
 					raw, err := json.Marshal(objs[sIdx].Object)
 					if err != nil {
 						return err
@@ -850,6 +918,7 @@ func (s *MigrationSourceSyncer) restoreMigrationSourceWork(
 
 		delete(work.Annotations, migrationWorkBaselineAnnotation)
 		delete(work.Annotations, migrationWorkAppliedAnnotation)
+		delete(work.Annotations, appliedRequestKey)
 		return apiClient.Update(ctx, work)
 	})
 }

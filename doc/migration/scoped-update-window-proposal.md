@@ -11,6 +11,12 @@ Paired with `stolostron/managedcluster-import-controller#1465` to replace `#2921
 5. **Close window before cutover (`closeMigrationWindows`):** remove `allow-manifestwork-update` while retaining `migration-work-request`, wait until `migration-work-active` clears, `migration-work-closed` matches the request, and all `ManifestConfigs` are `ReadOnly`, then delete `migration-work-request` and set `HubAcceptsClient=false`.
 6. **Rollback (`restoreMigrationSourceWork`):** close any active migration window and confirm `ReadOnly` before mutating the work, restore the recorded baseline on the source `ManifestWork`, and clear `allow-manifestwork-update`, `migration-work-request`, and baseline/applied markers before `rollbackInitializing` drops `disable-auto-import` (at which point the import controller lifts `ReadOnly` and the work-agent applies the restored source configuration).
 
+## Upgrade order
+
+Wait for stolostron/managedcluster-import-controller#1465 to merge. Deploy the controller build that contains it on each scoped-mode source hub before deploying this agent. An ACM version alone is not a capability acknowledgement. Do not bypass the acknowledgement on timeout.
+
+Complete or roll back in-flight migrations before upgrading the agent. Older agents did not persist a migration-bound initialization mode. If that record is absent, registration stops rather than inferring legacy mode from the current ACM version and bypassing a scoped cutover gate.
+
 ## Remaining gates before merge
 
 - [ ] Maintainer agreement on the wire contract and constant ownership.

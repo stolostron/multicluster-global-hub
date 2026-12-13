@@ -96,6 +96,22 @@ func newTestCluster(name string) *clusterv1.ManagedCluster {
 func simulatedScopedControllerInterceptor() interceptor.Funcs {
 	return interceptor.Funcs{
 		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if mc, ok := obj.(*clusterv1.ManagedCluster); ok && !mc.Spec.HubAcceptsClient {
+				prior := &clusterv1.ManagedCluster{}
+				if err := c.Get(ctx, client.ObjectKeyFromObject(mc), prior); err != nil {
+					return err
+				}
+				if prior.Spec.HubAcceptsClient {
+					work := &workv1.ManifestWork{}
+					if err := c.Get(ctx, sourceWorkKey(mc.Name), work); err != nil {
+						return err
+					}
+					closed := work.Annotations[migrationWindowClosed]
+					if closed == "" || closed != work.Annotations[appliedRequestKey] || work.Annotations[migrationWindowActive] != "" || !sourceWorkAllReadOnly(work) {
+						return fmt.Errorf("cutover before matching ReadOnly closure on %s", mc.Name)
+					}
+				}
+			}
 			if err := c.Update(ctx, obj, opts...); err != nil {
 				return err
 			}
@@ -411,7 +427,8 @@ func TestRegisteringRetriesIdempotentlyAfterWindowClosed(t *testing.T) {
 	if mc.Annotations == nil {
 		mc.Annotations = map[string]string{}
 	}
-	mc.Annotations[migrationWindowRequest] = `{"version":"v1","migrationID":"mig-retry"}`
+	require.NoError(t, c.Get(ctx, sourceWorkKey("spoke-1"), updatedWork), "read closure acknowledgement")
+	mc.Annotations[migrationWindowRequest] = updatedWork.Annotations[migrationWindowClosed]
 	require.NoError(t, c.Update(ctx, mc))
 
 	// Second registering (e.g. after agent restart) must succeed idempotently AND clean up
@@ -420,6 +437,11 @@ func TestRegisteringRetriesIdempotentlyAfterWindowClosed(t *testing.T) {
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "spoke-1"}, mc))
 	require.NotContains(t, mc.Annotations, migrationWindowRequest)
 	require.NotContains(t, mc.Annotations, migrationWindowOptIn)
+	// Historical Applied=True does not attest a different ReadOnly workload.
+	updatedWork.Spec.Workload.Manifests = updatedWork.Spec.Workload.Manifests[1:]
+	require.NoError(t, c.Update(ctx, updatedWork), "simulate payload drift")
+	_, _, err := syncer.checkMigrationSourceWorkApplied(ctx, c, "spoke-1", evt, evt.BootstrapSecret)
+	require.Error(t, err, "reject closed retry after payload drift")
 }
 
 func TestRollbackRestoresOriginalSourceWorkAndCleansWindowAnnotations(t *testing.T) {
@@ -461,6 +483,36 @@ func TestRollbackRestoresOriginalSourceWorkAndCleansWindowAnnotations(t *testing
 		require.NoError(t, json.Unmarshal(m.Raw, &obj.Object))
 		require.NotEqual(t, "bootstrap-hub2", obj.GetName())
 	}
+}
+
+func TestForeignActiveWindowIsNotClosedByRollback(t *testing.T) {
+	ctx := context.Background()
+	w := newTestKlusterletWork("spoke", "uid")
+	foreign := `{"migrationID":"other"}`
+	w.Annotations = map[string]string{migrationWindowActive: foreign, migrationWorkBaselineAnnotation: foreign}
+	mc := newTestCluster("spoke")
+	mc.Annotations = map[string]string{migrationWindowRequest: foreign, migrationWindowOptIn: "true"}
+	c := fake.NewClientBuilder().WithScheme(configs.GetRuntimeScheme()).WithObjects(mc, w).Build()
+	s := &MigrationSourceSyncer{client: c}
+	err := s.restoreMigrationSourceWork(ctx, "spoke", &migration.MigrationSourceBundle{MigrationId: "ours"})
+	require.ErrorContains(t, err, "ownership", "reject foreign rollback before closing the window")
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "spoke"}, mc), "read foreign cluster")
+	require.Equal(t, "true", mc.Annotations[migrationWindowOptIn], "leave foreign opt-in intact")
+}
+
+func TestExistingTargetSurvivesRollback(t *testing.T) {
+	ctx := context.Background()
+	w := newTestKlusterletWork("spoke", "uid")
+	raw := []byte(`{"apiVersion":"v1","kind":"Secret","metadata":{"name":"bootstrap-hub2","namespace":"open-cluster-management-agent","labels":{"keep":"true"}},"data":{"other":"YWJj"}}`)
+	w.Spec.Workload.Manifests = append(w.Spec.Workload.Manifests, workv1.Manifest{RawExtension: runtime.RawExtension{Raw: raw}})
+	c := fake.NewClientBuilder().WithScheme(configs.GetRuntimeScheme()).WithObjects(w).Build()
+	s := &MigrationSourceSyncer{client: c}
+	evt := &migration.MigrationSourceBundle{MigrationId: "id"}
+	_, _, err := s.prepareMigrationSourceWork(ctx, "spoke", evt, newTestBootstrapSecret("hub2"))
+	require.NoError(t, err, "prepare existing target")
+	require.NoError(t, s.restoreMigrationSourceWork(ctx, "spoke", evt), "restore existing target")
+	require.NoError(t, c.Get(ctx, sourceWorkKey("spoke"), w), "read restored target")
+	require.JSONEq(t, string(raw), string(w.Spec.Workload.Manifests[3].Raw), "keep labels, other data and missing original kubeconfig")
 }
 
 func TestCurrentHubBootstrapRemovedOnRollback(t *testing.T) {

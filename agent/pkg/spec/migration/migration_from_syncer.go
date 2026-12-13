@@ -773,7 +773,7 @@ func (m *MigrationSourceSyncer) registering(
 		if err := m.recordMigrationSourceWorksApplied(ctx, migratingEvt, appliedGens); err != nil {
 			return err
 		}
-		if err := m.closeMigrationWindows(ctx, migratingEvt.ManagedClusters, alreadyClosed); err != nil {
+		if err := m.closeMigrationWindows(ctx, migratingEvt.ManagedClusters, alreadyClosed, migratingEvt.MigrationId, ""); err != nil {
 			return err
 		}
 	}
@@ -944,6 +944,16 @@ func (s *MigrationSourceSyncer) rollbackInitializing(ctx context.Context,
 		s.clusterErrors = map[string]string{}
 	}
 	for _, managedCluster := range migrationSourceHubEvent.ManagedClusters {
+		before := &clusterv1.ManagedCluster{}
+		if err := s.client.Get(ctx, client.ObjectKey{Name: managedCluster}, before); err != nil && !apierrors.IsNotFound(err) {
+			s.clusterErrors[managedCluster] = err.Error()
+			continue
+		}
+		expectedRequest := before.Annotations[migrationWindowRequest]
+		if expectedRequest != "" && !ownedByMigration(expectedRequest, migrationSourceHubEvent.MigrationId) {
+			s.clusterErrors[managedCluster] = "foreign migration request"
+			continue
+		}
 		if err := s.restoreMigrationSourceWork(ctx, managedCluster, migrationSourceHubEvent); err != nil {
 			wrapped := fmt.Errorf("failed to restore source work for cluster %s: %w", managedCluster, err)
 			s.clusterErrors[managedCluster] = wrapped.Error()
@@ -989,6 +999,12 @@ func (s *MigrationSourceSyncer) rollbackInitializing(ctx context.Context,
 				return err
 			}
 			latestAnnotations := latestCluster.GetAnnotations()
+			if req := latestAnnotations[migrationWindowRequest]; req != "" && req != expectedRequest {
+				return fmt.Errorf("replacement migration request on %s", managedCluster)
+			}
+			if mode := latestAnnotations[sourceMigrationMode]; mode != "" && mode != modeRecord(migrationSourceHubEvent.MigrationId, true) && mode != modeRecord(migrationSourceHubEvent.MigrationId, false) {
+				return fmt.Errorf("foreign migration mode on %s", managedCluster)
+			}
 			if latestAnnotations == nil {
 				return nil // No annotations to remove
 			}

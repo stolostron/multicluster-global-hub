@@ -33,6 +33,31 @@ type migrationWorkRequest struct {
 	ExpiresAt       string `json:"expiresAt"`
 }
 
+// workloadDigest is the SHA-256 of json.Marshal(work.Spec.Workload), matching the
+// serialization the import controller uses to bind a request to its payload.
+func workloadDigest(work *workv1.ManifestWork) (string, error) {
+	payload, err := json.Marshal(work.Spec.Workload)
+	if err != nil {
+		return "", fmt.Errorf("encode migration workload: %w", err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(payload)), nil
+}
+
+// parseMigrationWorkRequest decodes a request or acknowledgement annotation value.
+func parseMigrationWorkRequest(raw string) (migrationWorkRequest, bool) {
+	var req migrationWorkRequest
+	if raw == "" || json.Unmarshal([]byte(raw), &req) != nil {
+		return migrationWorkRequest{}, false
+	}
+	return req, true
+}
+
+// ownedByMigration reports whether a request annotation value was written for migrationID.
+func ownedByMigration(raw, migrationID string) bool {
+	req, ok := parseMigrationWorkRequest(raw)
+	return ok && migrationID != "" && req.MigrationID == migrationID
+}
+
 func newMigrationWindowRequest(work *workv1.ManifestWork, migrationID, bootstrapSecret string, deadline, now time.Time) (string, error) {
 	if work == nil || work.UID == "" || work.Namespace == "" || work.Name != work.Namespace+"-klusterlet" || !work.DeletionTimestamp.IsZero() {
 		return "", fmt.Errorf("migration window requires an existing, non-deleting source klusterlet work")
@@ -50,13 +75,13 @@ func newMigrationWindowRequest(work *workv1.ManifestWork, migrationID, bootstrap
 	if !deadline.After(now) {
 		return "", fmt.Errorf("migration window deadline has expired")
 	}
-	payload, err := json.Marshal(work.Spec.Workload)
+	digest, err := workloadDigest(work)
 	if err != nil {
-		return "", fmt.Errorf("encode migration workload: %w", err)
+		return "", err
 	}
 	request := migrationWorkRequest{
 		Version: "v1", MigrationID: migrationID, WorkUID: string(work.UID), BootstrapSecret: bootstrapSecret,
-		PayloadSHA256: fmt.Sprintf("%x", sha256.Sum256(payload)), ExpiresAt: deadline.Format(time.RFC3339),
+		PayloadSHA256: digest, ExpiresAt: deadline.Format(time.RFC3339),
 	}
 	encoded, err := json.Marshal(request)
 	if err != nil {
