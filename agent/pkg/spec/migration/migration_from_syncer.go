@@ -473,6 +473,7 @@ func (s *MigrationSourceSyncer) processResourceByType(
 			delete(annotations, KlusterletConfigAnnotation)
 			delete(annotations, migrationWindowOptIn)
 			delete(annotations, migrationWindowRequest)
+			delete(annotations, sourceMigrationMode)
 		}
 		resource.SetAnnotations(annotations)
 	case "ClusterDeployment":
@@ -527,6 +528,15 @@ func (s *MigrationSourceSyncer) processResourceByType(
 		}
 		resource.SetAnnotations(annotations)
 	}
+}
+
+const sourceMigrationMode = "global-hub.open-cluster-management.io/source-migration-mode"
+
+func modeRecord(id string, scoped bool) string {
+	if scoped {
+		return "scoped:" + id
+	}
+	return "legacy:" + id
 }
 
 // initializing: attach klusterletconfig(with bootstrap kubeconfig secret) to managed clusters
@@ -613,6 +623,11 @@ func (m *MigrationSourceSyncer) initializing(ctx context.Context, source *migrat
 			if currentAnnotations == nil {
 				currentAnnotations = make(map[string]string)
 			}
+			mode := modeRecord(source.MigrationId, mutateSourceWork)
+			if existing := currentAnnotations[sourceMigrationMode]; existing != "" && existing != mode {
+				return fmt.Errorf("migration mode conflict on %s", managedCluster)
+			}
+			currentAnnotations[sourceMigrationMode] = mode
 			currentAnnotations[KlusterletConfigAnnotation] = klusterletConfig.GetName()
 			currentAnnotations[constants.ManagedClusterMigrating] = ""
 			// Disable auto-import to prevent the controller from generating kubeconfigs from both the source and
@@ -730,15 +745,27 @@ func (m *MigrationSourceSyncer) registering(
 ) error {
 	ctx, cancel := context.WithTimeout(ctx, remainingExpireTime(expireTimeFromContext(ctx)))
 	defer cancel()
-	mch, err := utils.ListMCH(ctx, m.client)
+	c, err := m.migrationSourceClient()
 	if err != nil {
 		return err
 	}
-	version := ""
-	if mch != nil {
-		version = mch.Status.CurrentVersion
+	var scoped bool
+	for i, name := range migratingEvt.ManagedClusters {
+		mc := &clusterv1.ManagedCluster{}
+		if err := c.Get(ctx, client.ObjectKey{Name: name}, mc); err != nil {
+			return fmt.Errorf("read initialization mode for %s: %w", name, err)
+		}
+		mode := mc.Annotations[sourceMigrationMode]
+		useWindow := mode == modeRecord(migratingEvt.MigrationId, true)
+		if !useWindow && mode != modeRecord(migratingEvt.MigrationId, false) {
+			return fmt.Errorf("missing or foreign initialization mode for %s", name)
+		}
+		if i > 0 && scoped != useWindow {
+			return fmt.Errorf("inconsistent initialization modes in migration batch")
+		}
+		scoped = useWindow
 	}
-	if sourceWorkMutationSupported(version) {
+	if scoped {
 		appliedGens, alreadyClosed, err := m.waitForMigrationSourceWorksApplied(ctx, migratingEvt)
 		if err != nil {
 			return err
@@ -912,14 +939,17 @@ func (s *MigrationSourceSyncer) rollbackInitializing(ctx context.Context,
 
 	// Restore source works before dropping disable-auto-import so Hive/auto-import
 	// cannot reconcile a work that still carries the migration bootstrap kubeconfig.
+	var restoreErrs []error
+	if s.clusterErrors == nil {
+		s.clusterErrors = map[string]string{}
+	}
 	for _, managedCluster := range migrationSourceHubEvent.ManagedClusters {
 		if err := s.restoreMigrationSourceWork(ctx, managedCluster, migrationSourceHubEvent); err != nil {
-			return fmt.Errorf("failed to restore source work for cluster %s: %w", managedCluster, err)
+			wrapped := fmt.Errorf("failed to restore source work for cluster %s: %w", managedCluster, err)
+			s.clusterErrors[managedCluster] = wrapped.Error()
+			restoreErrs = append(restoreErrs, wrapped)
+			continue
 		}
-	}
-
-	// 3. Clean up managed cluster annotations
-	for _, managedCluster := range migrationSourceHubEvent.ManagedClusters {
 		log.Infof("cleaning up annotations for managed cluster: %s", managedCluster)
 
 		mc := &clusterv1.ManagedCluster{}
@@ -946,7 +976,7 @@ func (s *MigrationSourceSyncer) rollbackInitializing(ctx context.Context,
 		_, hasAllowUpdate := annotations[migrationWindowOptIn]
 		_, hasWindowRequest := annotations[migrationWindowRequest]
 
-		if !hasMigrating && !hasKlusterletConfig && !hasDisableAutoImport && !hasAllowUpdate && !hasWindowRequest {
+		if !hasMigrating && !hasKlusterletConfig && !hasDisableAutoImport && !hasAllowUpdate && !hasWindowRequest && annotations[sourceMigrationMode] == "" {
 			log.Infof("no migration annotations found on managed cluster %s, skipping cleanup", managedCluster)
 			continue
 		}
@@ -967,6 +997,7 @@ func (s *MigrationSourceSyncer) rollbackInitializing(ctx context.Context,
 			delete(latestAnnotations, apiconstants.DisableAutoImportAnnotation)
 			delete(latestAnnotations, migrationWindowOptIn)
 			delete(latestAnnotations, migrationWindowRequest)
+			delete(latestAnnotations, sourceMigrationMode)
 			latestCluster.SetAnnotations(latestAnnotations)
 			return s.client.Update(ctx, latestCluster)
 		})
@@ -989,7 +1020,7 @@ func (s *MigrationSourceSyncer) rollbackInitializing(ctx context.Context,
 
 	// Prepare detailed result message
 	if len(s.clusterErrors) > 0 {
-		return fmt.Errorf("failed to rollback %v managed clusters, get more details in events", len(s.clusterErrors))
+		return errors.Join(append(restoreErrs, fmt.Errorf("failed to rollback %v managed clusters, get more details in events", len(s.clusterErrors)))...)
 	}
 	return nil
 }

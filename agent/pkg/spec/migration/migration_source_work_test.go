@@ -500,6 +500,49 @@ func TestCurrentHubBootstrapRemovedOnRollback(t *testing.T) {
 		"rollback must remove the target bootstrap secret")
 }
 
+func TestRegistrationUsesRecordedMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode, version string
+		cutover       bool
+	}{
+		{"legacy:id", "2.17.0", true}, {"scoped:id", "", false}, {"legacy:different", "2.16.0", false}, {"", "2.16.0", false},
+	} {
+		t.Run(tc.mode+"/"+tc.version, func(t *testing.T) {
+			mc := newTestCluster("spoke")
+			mc.Annotations = map[string]string{sourceMigrationMode: tc.mode}
+			c := fake.NewClientBuilder().WithScheme(configs.GetRuntimeScheme()).WithObjects(mc, newTestMCH(tc.version)).Build()
+			s := &MigrationSourceSyncer{client: c}
+			ctx := withExpireTime(context.Background(), time.Now().Add(time.Second))
+			err := s.registering(ctx, &migration.MigrationSourceBundle{MigrationId: "id", ManagedClusters: []string{"spoke"}})
+			if tc.cutover {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "spoke"}, mc))
+			require.Equal(t, !tc.cutover, mc.Spec.HubAcceptsClient, "only recorded legacy mode may bypass the window gates")
+		})
+	}
+}
+
+func TestRollbackContinuesAfterRestoreFailure(t *testing.T) {
+	bad, good := newTestCluster("bad"), newTestCluster("good")
+	for _, mc := range []*clusterv1.ManagedCluster{bad, good} {
+		mc.Annotations = map[string]string{apiconstants.DisableAutoImportAnnotation: "", sourceMigrationMode: "scoped:id"}
+	}
+	work := newTestKlusterletWork("bad", "uid-bad")
+	work.Annotations = map[string]string{migrationWorkBaselineAnnotation: "malformed"}
+	c := fake.NewClientBuilder().WithScheme(configs.GetRuntimeScheme()).WithObjects(bad, good, work).Build()
+	s := &MigrationSourceSyncer{client: c}
+	ctx := context.Background()
+	err := s.rollbackInitializing(ctx, &migration.MigrationSourceBundle{MigrationId: "id", ManagedClusters: []string{"bad", "good"}, ToHub: "hub2"})
+	require.ErrorContains(t, err, "decode migration baseline for cluster bad")
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "bad"}, bad))
+	require.Contains(t, bad.Annotations, apiconstants.DisableAutoImportAnnotation, "failed cluster must remain paused")
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "good"}, good))
+	require.NotContains(t, good.Annotations, apiconstants.DisableAutoImportAnnotation, "healthy cluster must finish cleanup")
+}
+
 func TestLegacyACM214Through216SkipsSourceWorkMutation(t *testing.T) {
 	for _, v := range []string{"2.14.0", "2.15.2", "2.16.1"} {
 		require.False(t, sourceWorkMutationSupported(v), "ACM %s must stay on legacy KlusterletConfig path", v)
