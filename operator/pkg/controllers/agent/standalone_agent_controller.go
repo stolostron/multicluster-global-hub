@@ -65,6 +65,19 @@ var deplomentPred = predicate.Funcs{
 	},
 }
 
+// mghaPred restricts the MulticlusterGlobalHubAgent watch to the operator's own namespace.
+var mghaPred = predicate.Funcs{
+	CreateFunc: func(e event.CreateEvent) bool {
+		return e.Object.GetNamespace() == commonutils.GetDefaultNamespace()
+	},
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		return e.ObjectNew.GetNamespace() == commonutils.GetDefaultNamespace()
+	},
+	DeleteFunc: func(e event.DeleteEvent) bool {
+		return e.Object.GetNamespace() == commonutils.GetDefaultNamespace()
+	},
+}
+
 var configMapPredicate = predicate.Funcs{
 	CreateFunc: func(e event.CreateEvent) bool {
 		return e.Object.GetNamespace() == commonutils.GetDefaultNamespace() &&
@@ -91,7 +104,7 @@ func StartStandaloneAgentController(ctx context.Context, mgr ctrl.Manager) error
 	err := ctrl.NewControllerManagedBy(mgr).
 		Named("standalone-agent-reconciler").
 		Watches(&v1alpha1.MulticlusterGlobalHubAgent{},
-			&handler.EnqueueRequestForObject{}).
+			&handler.EnqueueRequestForObject{}, builder.WithPredicates(mghaPred)).
 		Watches(&appsv1.Deployment{},
 			&handler.EnqueueRequestForObject{}, builder.WithPredicates(deplomentPred)).
 		Watches(&corev1.ConfigMap{},

@@ -55,9 +55,9 @@ var log = logger.DefaultZapLogger()
 func (r *BackupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log.Debugf("reconcile backup")
 
-	// mgh is used to update backup condition
+	// mgh is used to update backup condition, scoped to the operator namespace
 	mghList := &globalhubv1alpha4.MulticlusterGlobalHubList{}
-	err := r.List(ctx, mghList)
+	err := r.List(ctx, mghList, client.InNamespace(utils.GetDefaultNamespace()))
 	if err != nil {
 		log.Error(err)
 		return ctrl.Result{}, err

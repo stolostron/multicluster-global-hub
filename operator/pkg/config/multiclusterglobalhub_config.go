@@ -42,6 +42,7 @@ import (
 	operatorconstants "github.com/stolostron/multicluster-global-hub/operator/pkg/constants"
 	"github.com/stolostron/multicluster-global-hub/pkg/constants"
 	"github.com/stolostron/multicluster-global-hub/pkg/logger"
+	"github.com/stolostron/multicluster-global-hub/pkg/utils"
 )
 
 // ManifestImage contains details for a specific image version
@@ -160,15 +161,16 @@ func SeedGrafanaAdminPassword(password string) {
 	}
 }
 
+// MGHPred accepts operand CR events only from the operator's own namespace.
 var MGHPred = predicate.Funcs{
 	CreateFunc: func(e event.CreateEvent) bool {
-		return true
+		return e.Object.GetNamespace() == utils.GetDefaultNamespace()
 	},
 	UpdateFunc: func(e event.UpdateEvent) bool {
-		return true
+		return e.ObjectNew.GetNamespace() == utils.GetDefaultNamespace()
 	},
 	DeleteFunc: func(e event.DeleteEvent) bool {
-		return true
+		return e.Object.GetNamespace() == utils.GetDefaultNamespace()
 	},
 }
 
@@ -420,27 +422,33 @@ func SetMulticlusterGlobalHubConfig(ctx context.Context, mgh *v1alpha4.Multiclus
 	return nil
 }
 
+// GetMulticlusterGlobalHub returns the MulticlusterGlobalHub singleton from the operator's
+// own namespace. CRs in any other namespace are ignored.
 func GetMulticlusterGlobalHub(ctx context.Context, c client.Client) (*v1alpha4.MulticlusterGlobalHub, error) {
 	mghList := &v1alpha4.MulticlusterGlobalHubList{}
-	err := c.List(ctx, mghList)
+	err := c.List(ctx, mghList, client.InNamespace(utils.GetDefaultNamespace()))
 	if err != nil {
 		return nil, err
 	}
 	if len(mghList.Items) != 1 {
-		log.Debugf("mgh may have 1 instance, but got %v", len(mghList.Items))
+		log.Debugf("mgh may have 1 instance in namespace %s, but got %v",
+			utils.GetDefaultNamespace(), len(mghList.Items))
 		return nil, nil
 	}
 	return &mghList.Items[0], nil
 }
 
+// GetMulticlusterGlobalHubAgent returns the MulticlusterGlobalHubAgent singleton from the
+// operator's own namespace. CRs in any other namespace are ignored.
 func GetMulticlusterGlobalHubAgent(ctx context.Context, c client.Client) (*v1alpha1.MulticlusterGlobalHubAgent, error) {
 	mghaList := &v1alpha1.MulticlusterGlobalHubAgentList{}
-	err := c.List(ctx, mghaList)
+	err := c.List(ctx, mghaList, client.InNamespace(utils.GetDefaultNamespace()))
 	if err != nil {
 		return nil, err
 	}
 	if len(mghaList.Items) != 1 {
-		log.Debugf("mgha may have 1 instance, but got %v", len(mghaList.Items))
+		log.Debugf("mgha may have 1 instance in namespace %s, but got %v",
+			utils.GetDefaultNamespace(), len(mghaList.Items))
 		return nil, nil
 	}
 	return &mghaList.Items[0], nil

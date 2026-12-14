@@ -217,6 +217,9 @@ func newHubHAACLReconcilerFixtures(
 ) (*runtime.Scheme, client.Client, *operatorv1alpha4.MulticlusterGlobalHub, *kafkav1beta2.KafkaUser) {
 	t.Helper()
 
+	// the singleton lookup is scoped to the operator's own namespace
+	t.Setenv("POD_NAMESPACE", "test-ns")
+
 	scheme := runtime.NewScheme()
 	if err := kafkav1beta2.AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme(KafkaUser) error = %v", err)

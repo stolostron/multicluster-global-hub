@@ -155,6 +155,9 @@ func TestMigrationACLReconcilerReconcileNotFound(t *testing.T) {
 	operatorconfig.SetBYOKafka(false)
 	operatorconfig.SetMigrationTopic("gh-migration")
 
+	// the singleton lookup is scoped to the operator's own namespace
+	t.Setenv("POD_NAMESPACE", "test-ns")
+
 	scheme := runtime.NewScheme()
 	if err := operatorv1alpha4.AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme(MulticlusterGlobalHub) error = %v", err)
@@ -326,6 +329,9 @@ func newMigrationACLReconcilerFixtures(
 	t *testing.T,
 ) (*runtime.Scheme, client.Client, *operatorv1alpha4.MulticlusterGlobalHub, *kafkav1beta2.KafkaUser) {
 	t.Helper()
+
+	// the singleton lookup is scoped to the operator's own namespace
+	t.Setenv("POD_NAMESPACE", "test-ns")
 
 	scheme := runtime.NewScheme()
 	if err := operatorv1alpha4.AddToScheme(scheme); err != nil {
