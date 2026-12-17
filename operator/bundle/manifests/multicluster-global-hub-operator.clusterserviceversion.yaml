@@ -41,7 +41,7 @@ metadata:
     categories: Integration & Delivery,OpenShift Optional
     certified: "false"
     containerImage: quay.io/stolostron/multicluster-global-hub-operator:latest
-    createdAt: "2026-08-04T11:00:08Z"
+    createdAt: "2026-12-17T07:26:50Z"
     description: Manages the installation and upgrade of the Multicluster Global Hub.
     features.operators.openshift.io/cnf: "false"
     features.operators.openshift.io/cni: "false"
@@ -1314,6 +1314,8 @@ spec:
               containers:
               - args:
                 - --leader-election
+                - --metrics-bind-address=:8443
+                - --metrics-cert-dir=/tmp/k8s-metrics-server/serving-certs
                 command:
                 - multicluster-global-hub-operator
                 env:
@@ -1341,6 +1343,9 @@ spec:
                   periodSeconds: 20
                 name: multicluster-global-hub-operator
                 ports:
+                - containerPort: 8443
+                  name: https
+                  protocol: TCP
                 - containerPort: 9443
                   name: webhook-server
                   protocol: TCP
@@ -1357,6 +1362,9 @@ spec:
                 securityContext:
                   allowPrivilegeEscalation: false
                 volumeMounts:
+                - mountPath: /tmp/k8s-metrics-server/serving-certs
+                  name: metrics-certs
+                  readOnly: true
                 - mountPath: /tmp/k8s-webhook-server/serving-certs
                   name: webhook-certs
                   readOnly: true
@@ -1365,6 +1373,15 @@ spec:
               serviceAccountName: multicluster-global-hub-operator
               terminationGracePeriodSeconds: 10
               volumes:
+              - name: metrics-certs
+                secret:
+                  defaultMode: 420
+                  items:
+                  - key: tls.crt
+                    path: tls.crt
+                  - key: tls.key
+                    path: tls.key
+                  secretName: multicluster-global-hub-operator-metrics-certs
               - name: webhook-certs
                 secret:
                   defaultMode: 420
