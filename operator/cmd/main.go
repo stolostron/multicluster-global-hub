@@ -34,7 +34,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
-	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"github.com/stolostron/multicluster-global-hub/operator/pkg/config"
@@ -77,9 +77,14 @@ func doMain(ctx context.Context, cfg *rest.Config) error {
 		return fmt.Errorf("failed to load controller config: %w", err)
 	}
 
-	mgr, err := getManager(cfg, operatorConfig)
+	mgr, metricsCARunnable, err := getManager(cfg, kubeClient, operatorConfig)
 	if err != nil {
 		return fmt.Errorf("unable to start manager: %w", err)
+	}
+	if metricsCARunnable != nil {
+		if err := mgr.Add(metricsCARunnable); err != nil {
+			return fmt.Errorf("unable to add metrics client CA controller: %w", err)
+		}
 	}
 
 	olmVersion, err := detectOLMVersion(ctx, mgr.GetAPIReader())
@@ -133,8 +138,13 @@ func parseFlags() *config.OperatorConfig {
 		PodNamespace: utils.GetDefaultNamespace(),
 	}
 
-	pflag.StringVar(&config.MetricsAddress, "metrics-bind-address", ":8080",
+	pflag.StringVar(&config.MetricsAddress, "metrics-bind-address", operatormetrics.DefaultMetricsBindAddress,
 		"The address the metric endpoint binds to.")
+	pflag.StringVar(&config.MetricsCertDir, "metrics-cert-dir", operatormetrics.DefaultMetricsCertDir,
+		"The directory that contains the metrics server TLS certificate and key.")
+	pflag.BoolVar(&config.MetricsInsecureLoopback, "metrics-insecure-loopback", false,
+		"Development only: serve metrics over self-signed HTTPS without client-certificate authentication. "+
+			"Requires a loopback IP --metrics-bind-address such as 127.0.0.1:8443.")
 	pflag.StringVar(&config.ProbeAddress, "health-probe-bind-address", ":8081",
 		"The address the probe endpoint binds to.")
 	pflag.BoolVar(&config.LeaderElection, "leader-election", false,
@@ -171,10 +181,14 @@ func detectOLMVersion(ctx context.Context, r client.Reader) (string, error) {
 	}
 }
 
-func getManager(restConfig *rest.Config, operatorConfig *config.OperatorConfig) (ctrl.Manager, error) {
+func getManager(
+	restConfig *rest.Config,
+	kubeClient kubernetes.Interface,
+	operatorConfig *config.OperatorConfig,
+) (ctrl.Manager, manager.Runnable, error) {
 	electionConfig, err := config.GetElectionConfig()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	leaseDuration := time.Duration(electionConfig.LeaseDuration) * time.Second
 	renewDeadline := time.Duration(electionConfig.RenewDeadline) * time.Second
@@ -184,19 +198,29 @@ func getManager(restConfig *rest.Config, operatorConfig *config.OperatorConfig) 
 	defer tlsCancel()
 	tlsConfigFunc, profileType, err := utils.BuildMetricsTLSConfigFunc(tlsCtx, restConfig)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if profileType != "" {
-		setupLog.Info("Configuring webhook server TLS from cluster APIServer profile", "profileType", profileType)
+		setupLog.Infow("Configuring webhook and metrics server TLS from cluster APIServer profile",
+			"profileType", profileType)
 	} else {
-		setupLog.Info("Using TLS 1.3 for webhook server (cluster APIServer profile unavailable)")
+		setupLog.Info("Using TLS 1.3 for webhook and metrics servers (cluster APIServer profile unavailable)")
+	}
+
+	metricsOptions, metricsCARunnable, err := operatormetrics.BuildMetricsServerOptions(operatormetrics.ServerTLSConfig{
+		BindAddress:      operatorConfig.MetricsAddress,
+		CertDir:          operatorConfig.MetricsCertDir,
+		TLSProfileFunc:   tlsConfigFunc,
+		KubeClient:       kubeClient,
+		InsecureLoopback: operatorConfig.MetricsInsecureLoopback,
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Scheme: config.GetRuntimeScheme(),
-		Metrics: metricsserver.Options{
-			BindAddress: operatorConfig.MetricsAddress,
-		},
+		Scheme:  config.GetRuntimeScheme(),
+		Metrics: metricsOptions,
 		WebhookServer: &webhook.DefaultServer{
 			Options: webhook.Options{
 				Port:    webhookPort,
@@ -213,5 +237,5 @@ func getManager(restConfig *rest.Config, operatorConfig *config.OperatorConfig) 
 		NewCache:                config.InitCache,
 	})
 
-	return mgr, err
+	return mgr, metricsCARunnable, err
 }

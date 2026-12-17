@@ -26,9 +26,9 @@ resources:
 
 patchesStrategicMerge:
 # Protect the /metrics endpoint by putting it behind auth.
-# If you want your multicluster-global-hub-operator to expose the /metrics
-# endpoint w/o any authn/z, please comment the following line.
-# - manager_auth_proxy_patch.yaml
+# Native HTTPS + mTLS client-certificate auth is served directly by the operator;
+# kube-rbac-proxy sidecar is not used.
+#- manager_auth_proxy_patch.yaml
 
 # Mount the controller config file for loading manager configurations
 # through a ComponentConfig type

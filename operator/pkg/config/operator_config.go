@@ -16,6 +16,8 @@ const (
 
 type OperatorConfig struct {
 	MetricsAddress            string
+	MetricsCertDir            string
+	MetricsInsecureLoopback   bool
 	ProbeAddress              string
 	PodNamespace              string
 	LeaderElection            bool
