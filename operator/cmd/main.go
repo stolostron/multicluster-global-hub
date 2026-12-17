@@ -39,6 +39,7 @@ import (
 
 	"github.com/stolostron/multicluster-global-hub/operator/pkg/config"
 	"github.com/stolostron/multicluster-global-hub/operator/pkg/controllers"
+	operatormetrics "github.com/stolostron/multicluster-global-hub/operator/pkg/metrics"
 	globalhubwebhook "github.com/stolostron/multicluster-global-hub/operator/pkg/webhook"
 	"github.com/stolostron/multicluster-global-hub/pkg/logger"
 	"github.com/stolostron/multicluster-global-hub/pkg/utils"
@@ -100,6 +101,10 @@ func doMain(ctx context.Context, cfg *rest.Config) error {
 	err = controllers.NewMetaController(mgr, kubeClient, operatorConfig, imageClient).SetupWithManager(mgr)
 	if err != nil {
 		return fmt.Errorf("unable to create meta controller: %w", err)
+	}
+
+	if err := operatormetrics.NewHealthMetricsReconciler(mgr.GetClient()).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("unable to create health metrics controller: %w", err)
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
