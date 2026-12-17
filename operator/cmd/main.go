@@ -112,6 +112,18 @@ func doMain(ctx context.Context, cfg *rest.Config) error {
 		return fmt.Errorf("unable to create health metrics controller: %w", err)
 	}
 
+	platformMonitoring, err := operatormetrics.PlatformMonitoringEnabled(ctx, mgr.GetAPIReader(),
+		operatorConfig.MetricsAddress, operatorConfig.MetricsInsecureLoopback)
+	if err != nil {
+		return fmt.Errorf("failed to detect platform monitoring: %w", err)
+	}
+	setupLog.Infof("operator metrics platform monitoring integration enabled: %t", platformMonitoring)
+	if err := operatormetrics.NewPlatformMonitoringReconciler(
+		mgr.GetAPIReader(), mgr.GetClient(), operatorConfig.PodNamespace, platformMonitoring,
+	).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("unable to create platform monitoring controller: %w", err)
+	}
+
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return fmt.Errorf("unable to set up health check: %w", err)
 	}
