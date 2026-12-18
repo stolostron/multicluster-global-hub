@@ -6,6 +6,7 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	addonv1 "github.com/stolostron/klusterlet-addon-controller/pkg/apis/agent/v1"
@@ -865,6 +866,235 @@ func TestAdmissionHandler_Handle_CrossCheck(t *testing.T) {
 
 			if len(resp.Patches) != tt.expectedPatches {
 				t.Errorf("expected %d patches, got %d patches", tt.expectedPatches, len(resp.Patches))
+			}
+		})
+	}
+}
+
+func TestAdmissionHandler_Handle_Guard(t *testing.T) {
+	t.Setenv("POD_NAMESPACE", "multicluster-global-hub")
+	scheme := config.GetRuntimeScheme()
+
+	tests := []struct {
+		name                   string
+		kind                   string
+		group                  string
+		version                string
+		operation              admissionv1.Operation
+		namespace              string
+		objName                string
+		object                 runtime.Object
+		expectedAllowed        bool
+		expectedMessageSnippet string
+	}{
+		{
+			name:            "MGH in the operator namespace with the canonical name - allowed",
+			kind:            "MulticlusterGlobalHub",
+			group:           "operator.open-cluster-management.io",
+			version:         "v1alpha4",
+			operation:       admissionv1.Create,
+			namespace:       "multicluster-global-hub",
+			objName:         "multiclusterglobalhub",
+			expectedAllowed: true,
+		},
+		{
+			name:            "MGHA in the operator namespace with the canonical name - allowed",
+			kind:            "MulticlusterGlobalHubAgent",
+			group:           "operator.open-cluster-management.io",
+			version:         "v1alpha1",
+			operation:       admissionv1.Create,
+			namespace:       "multicluster-global-hub",
+			objName:         "multiclusterglobalhubagent",
+			expectedAllowed: true,
+		},
+		{
+			name:            "MCM in the operator namespace with an arbitrary name - allowed",
+			kind:            "ManagedClusterMigration",
+			group:           "global-hub.open-cluster-management.io",
+			version:         "v1alpha1",
+			operation:       admissionv1.Create,
+			namespace:       "multicluster-global-hub",
+			objName:         "tenant-migration",
+			expectedAllowed: true,
+		},
+		{
+			name:                   "MGH in a tenant namespace - denied",
+			kind:                   "MulticlusterGlobalHub",
+			group:                  "operator.open-cluster-management.io",
+			version:                "v1alpha4",
+			operation:              admissionv1.Create,
+			namespace:              "tenant-namespace",
+			objName:                "multiclusterglobalhub",
+			expectedAllowed:        false,
+			expectedMessageSnippet: `must be created in namespace "multicluster-global-hub"`,
+		},
+		{
+			name:                   "MGHA in a tenant namespace - denied",
+			kind:                   "MulticlusterGlobalHubAgent",
+			group:                  "operator.open-cluster-management.io",
+			version:                "v1alpha1",
+			operation:              admissionv1.Create,
+			namespace:              "tenant-namespace",
+			objName:                "multiclusterglobalhubagent",
+			expectedAllowed:        false,
+			expectedMessageSnippet: `must be created in namespace "multicluster-global-hub"`,
+		},
+		{
+			name:                   "MCM in a tenant namespace - denied",
+			kind:                   "ManagedClusterMigration",
+			group:                  "global-hub.open-cluster-management.io",
+			version:                "v1alpha1",
+			operation:              admissionv1.Create,
+			namespace:              "tenant-namespace",
+			objName:                "tenant-migration",
+			expectedAllowed:        false,
+			expectedMessageSnippet: `may only be created in namespace "multicluster-global-hub"`,
+		},
+		{
+			name:                   "MGH with a non-canonical name - denied",
+			kind:                   "MulticlusterGlobalHub",
+			group:                  "operator.open-cluster-management.io",
+			version:                "v1alpha4",
+			operation:              admissionv1.Create,
+			namespace:              "multicluster-global-hub",
+			objName:                "rogue-hub",
+			expectedAllowed:        false,
+			expectedMessageSnippet: `only one MulticlusterGlobalHub named "multiclusterglobalhub"`,
+		},
+		{
+			name:                   "MGHA with a non-canonical name - denied",
+			kind:                   "MulticlusterGlobalHubAgent",
+			group:                  "operator.open-cluster-management.io",
+			version:                "v1alpha1",
+			operation:              admissionv1.Create,
+			namespace:              "multicluster-global-hub",
+			objName:                "rogue-agent",
+			expectedAllowed:        false,
+			expectedMessageSnippet: `only one MulticlusterGlobalHubAgent named "multiclusterglobalhubagent"`,
+		},
+		{
+			name:            "MGH with an empty name (generateName) - denied",
+			kind:            "MulticlusterGlobalHub",
+			group:           "operator.open-cluster-management.io",
+			version:         "v1alpha4",
+			operation:       admissionv1.Create,
+			namespace:       "multicluster-global-hub",
+			objName:         "",
+			expectedAllowed: false,
+		},
+		{
+			name:            "MGHA with an empty name (generateName) - denied",
+			kind:            "MulticlusterGlobalHubAgent",
+			group:           "operator.open-cluster-management.io",
+			version:         "v1alpha1",
+			operation:       admissionv1.Create,
+			namespace:       "multicluster-global-hub",
+			objName:         "",
+			expectedAllowed: false,
+		},
+		{
+			name:            "MGH with a non-Create operation - allowed",
+			kind:            "MulticlusterGlobalHub",
+			group:           "operator.open-cluster-management.io",
+			version:         "v1alpha4",
+			operation:       admissionv1.Update,
+			namespace:       "tenant-namespace",
+			objName:         "rogue-hub",
+			expectedAllowed: true,
+		},
+		{
+			name:            "MulticlusterGlobalHub kind in another API group - allowed",
+			kind:            "MulticlusterGlobalHub",
+			group:           "tenant.example.com",
+			version:         "v1",
+			operation:       admissionv1.Create,
+			namespace:       "tenant-namespace",
+			objName:         "rogue-hub",
+			expectedAllowed: true,
+		},
+		{
+			name:            "MulticlusterGlobalHubAgent kind in another API group - allowed",
+			kind:            "MulticlusterGlobalHubAgent",
+			group:           "tenant.example.com",
+			version:         "v1",
+			operation:       admissionv1.Create,
+			namespace:       "tenant-namespace",
+			objName:         "rogue-agent",
+			expectedAllowed: true,
+		},
+		{
+			name:            "ManagedClusterMigration kind in another API group - allowed",
+			kind:            "ManagedClusterMigration",
+			group:           "tenant.example.com",
+			version:         "v1",
+			operation:       admissionv1.Create,
+			namespace:       "tenant-namespace",
+			objName:         "tenant-migration",
+			expectedAllowed: true,
+		},
+		{
+			name:            "ManagedCluster without the deploy mode label - still allowed",
+			kind:            "ManagedCluster",
+			group:           "cluster.open-cluster-management.io",
+			version:         "v1",
+			operation:       admissionv1.Create,
+			namespace:       "",
+			objName:         "test-cluster",
+			object:          &clusterv1.ManagedCluster{},
+			expectedAllowed: true,
+		},
+		{
+			name:            "KlusterletAddonConfig without a ManagedCluster - still allowed",
+			kind:            "KlusterletAddonConfig",
+			group:           "agent.open-cluster-management.io",
+			version:         "v1",
+			operation:       admissionv1.Create,
+			namespace:       "test-cluster",
+			objName:         "test-cluster",
+			object:          &addonv1.KlusterletAddonConfig{},
+			expectedAllowed: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+			admissionHandler := &admissionHandler{
+				client:  client,
+				decoder: admission.NewDecoder(scheme),
+			}
+
+			req := admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Kind: metav1.GroupVersionKind{
+						Group:   tt.group,
+						Version: tt.version,
+						Kind:    tt.kind,
+					},
+					Name:      tt.objName,
+					Namespace: tt.namespace,
+					Operation: tt.operation,
+				},
+			}
+			if tt.object != nil {
+				objJSON, err := json.Marshal(tt.object)
+				if err != nil {
+					t.Fatalf("failed to marshal object: %v", err)
+				}
+				req.Object = runtime.RawExtension{Raw: objJSON}
+			}
+
+			resp := admissionHandler.Handle(context.Background(), req)
+
+			if tt.expectedAllowed != resp.Allowed {
+				t.Errorf("expected allowed=%v, got allowed=%v, result=%v",
+					tt.expectedAllowed, resp.Allowed, resp.Result)
+			}
+			if tt.expectedMessageSnippet != "" &&
+				!strings.Contains(resp.Result.Message, tt.expectedMessageSnippet) {
+				t.Errorf("expected denial message to contain %q, got %q",
+					tt.expectedMessageSnippet, resp.Result.Message)
 			}
 		})
 	}

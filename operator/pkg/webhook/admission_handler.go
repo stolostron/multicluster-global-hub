@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	addonv1 "github.com/stolostron/klusterlet-addon-controller/pkg/apis/agent/v1"
+	admissionv1 "k8s.io/api/admission/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -21,9 +22,18 @@ import (
 
 	"github.com/stolostron/multicluster-global-hub/pkg/constants"
 	"github.com/stolostron/multicluster-global-hub/pkg/logger"
+	"github.com/stolostron/multicluster-global-hub/pkg/utils"
 )
 
 var log = logger.DefaultZapLogger()
+
+// The MulticlusterGlobalHub and MulticlusterGlobalHubAgent are singleton resources with
+// fixed names, and all the Global Hub singleton resources are only valid in the operator
+// namespace (CVE-2026-133354).
+const (
+	canonicalMulticlusterGlobalHubName      = "multiclusterglobalhub"
+	canonicalMulticlusterGlobalHubAgentName = "multiclusterglobalhubagent"
+)
 
 // NewAdmissionHandler creates a new admission webhook handler.
 // It handles ManagedCluster and KlusterletAddonConfig resources.
@@ -53,9 +63,45 @@ func (a *admissionHandler) Handle(ctx context.Context, req admission.Request) ad
 		return a.handleManagedCluster(ctx, req)
 	case "KlusterletAddonConfig":
 		return a.handleKlusterletAddonConfig(ctx, req)
+	case "MulticlusterGlobalHub":
+		return guardGlobalHubResource(req, "operator.open-cluster-management.io", req.Kind.Kind,
+			canonicalMulticlusterGlobalHubName)
+	case "MulticlusterGlobalHubAgent":
+		return guardGlobalHubResource(req, "operator.open-cluster-management.io", req.Kind.Kind,
+			canonicalMulticlusterGlobalHubAgentName)
+	case "ManagedClusterMigration":
+		return guardGlobalHubResource(req, "global-hub.open-cluster-management.io", req.Kind.Kind, "")
 	default:
 		return admission.Allowed("")
 	}
+}
+
+// guardGlobalHubResource guards the creation of the Global Hub singleton resources:
+// MulticlusterGlobalHub, MulticlusterGlobalHubAgent and ManagedClusterMigration.
+// OLMv0 role aggregation allows a namespace-scoped user to create them in their own
+// namespace (CVE-2026-133354), so a create is denied unless it targets the operator
+// namespace and, for the singleton kinds, the canonical name. The object is not decoded.
+func guardGlobalHubResource(req admission.Request, apiGroup, kind, canonicalName string) admission.Response {
+	if req.Operation != admissionv1.Create {
+		// the webhook rules only intercept CREATE, do not rely on it
+		return admission.Allowed("")
+	}
+
+	// only guard the expected API group, so a same-named kind in another group
+	// cannot inherit this policy
+	if req.Kind.Group != apiGroup {
+		return admission.Allowed("")
+	}
+
+	namespace := utils.GetDefaultNamespace()
+	if req.Namespace != namespace || (canonicalName != "" && req.Name != canonicalName) {
+		if canonicalName != "" {
+			return admission.Denied(fmt.Sprintf("only one %s named %q may exist and it must be created in namespace %q",
+				kind, canonicalName, namespace))
+		}
+		return admission.Denied(fmt.Sprintf("%s may only be created in namespace %q", kind, namespace))
+	}
+	return admission.Allowed("")
 }
 
 // handleManagedCluster handles the admission request for ManagedCluster

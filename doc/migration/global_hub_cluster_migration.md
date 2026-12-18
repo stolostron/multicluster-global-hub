@@ -183,6 +183,7 @@ apiVersion: global-hub.open-cluster-management.io/v1alpha1
 kind: ManagedClusterMigration
 metadata:
   name: migration-sample
+  namespace: multicluster-global-hub
 spec:
   from: local-cluster
   includedManagedClusters:

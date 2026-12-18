@@ -29,6 +29,7 @@ import (
 	"github.com/stolostron/multicluster-global-hub/operator/pkg/utils"
 	"github.com/stolostron/multicluster-global-hub/pkg/constants"
 	"github.com/stolostron/multicluster-global-hub/pkg/logger"
+	commonutils "github.com/stolostron/multicluster-global-hub/pkg/utils"
 )
 
 // +kubebuilder:rbac:groups=operator.open-cluster-management.io,resources=multiclusterglobalhubs,verbs=get;list;watch;
@@ -112,7 +113,9 @@ func (r *WebhookReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	webhookObjects, err := hohRenderer.Render("manifests", "", func(profile string) (interface{}, error) {
 		return WebhookVariables{
-			Namespace: mgh.Namespace,
+			// use the operator namespace instead of mgh.Namespace, so a wrongly placed
+			// sole MGH cannot point the webhook at a nonexistent Service
+			Namespace: commonutils.GetDefaultNamespace(),
 		}, nil
 	})
 	if err != nil {
@@ -171,13 +174,19 @@ var webhookPred = predicate.Funcs{
 			constants.GHOperatorOwnerLabelVal {
 			new := e.ObjectNew.(*admissionregistrationv1.MutatingWebhookConfiguration)
 			old := e.ObjectOld.(*admissionregistrationv1.MutatingWebhookConfiguration)
-			if len(new.Webhooks) != len(old.Webhooks) ||
-				new.Webhooks[0].Name != old.Webhooks[0].Name ||
-				!reflect.DeepEqual(new.Webhooks[0].AdmissionReviewVersions,
-					old.Webhooks[0].AdmissionReviewVersions) ||
-				!reflect.DeepEqual(new.Webhooks[0].Rules, old.Webhooks[0].Rules) ||
-				!reflect.DeepEqual(new.Webhooks[0].ClientConfig.Service, old.Webhooks[0].ClientConfig.Service) {
+			// compare every webhook entry, so drift in any of them is reconciled
+			if len(new.Webhooks) != len(old.Webhooks) {
 				return true
+			}
+			for i := range new.Webhooks {
+				if new.Webhooks[i].Name != old.Webhooks[i].Name ||
+					!reflect.DeepEqual(new.Webhooks[i].AdmissionReviewVersions,
+						old.Webhooks[i].AdmissionReviewVersions) ||
+					!reflect.DeepEqual(new.Webhooks[i].Rules, old.Webhooks[i].Rules) ||
+					!reflect.DeepEqual(new.Webhooks[i].ClientConfig.Service,
+						old.Webhooks[i].ClientConfig.Service) {
+					return true
+				}
 			}
 			return false
 		}

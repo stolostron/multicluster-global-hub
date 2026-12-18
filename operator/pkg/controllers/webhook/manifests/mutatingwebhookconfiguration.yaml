@@ -38,3 +38,37 @@ webhooks:
     - UPDATE
     resources:
     - managedclusters
+- admissionReviewVersions:
+  - v1
+  - v1beta1
+  clientConfig:
+    service:
+      name: multicluster-global-hub-webhook
+      namespace: {{.Namespace}}
+      port: 443
+      path: /mutating
+    caBundle: XG4=
+  failurePolicy: Fail
+  name: guard.global-hub.open-cluster-management.io
+  matchPolicy: Equivalent
+  sideEffects: None
+  rules:
+  - apiGroups:
+    - operator.open-cluster-management.io
+    apiVersions:
+    - '*'
+    operations:
+    - CREATE
+    resources:
+    - multiclusterglobalhubs
+    - multiclusterglobalhubagents
+    scope: Namespaced
+  - apiGroups:
+    - global-hub.open-cluster-management.io
+    apiVersions:
+    - '*'
+    operations:
+    - CREATE
+    resources:
+    - managedclustermigrations
+    scope: Namespaced

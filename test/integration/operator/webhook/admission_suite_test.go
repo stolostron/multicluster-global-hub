@@ -38,6 +38,9 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
+	migrationv1alpha1 "github.com/stolostron/multicluster-global-hub/operator/api/migration/v1alpha1"
+	globalhubv1alpha1 "github.com/stolostron/multicluster-global-hub/operator/api/operator/v1alpha1"
+	globalhubv1alpha4 "github.com/stolostron/multicluster-global-hub/operator/api/operator/v1alpha4"
 	mgrwebhook "github.com/stolostron/multicluster-global-hub/operator/pkg/webhook"
 	"github.com/stolostron/multicluster-global-hub/pkg/constants"
 	"github.com/stolostron/multicluster-global-hub/pkg/utils"
@@ -74,6 +77,12 @@ var _ = BeforeSuite(func() {
 					"0000_00_cluster.open-cluster-management.io_managedclusters.crd.yaml"),
 				filepath.Join("..", "..", "..", "manifest", "crd",
 					"0000_00_agent.open-cluster-management.io_klusterletaddonconfigs_crd.yaml"),
+				filepath.Join("..", "..", "..", "..", "operator", "config", "crd", "bases",
+					"operator.open-cluster-management.io_multiclusterglobalhubs.yaml"),
+				filepath.Join("..", "..", "..", "..", "operator", "config", "crd", "bases",
+					"operator.open-cluster-management.io_multiclusterglobalhubagents.yaml"),
+				filepath.Join("..", "..", "..", "..", "operator", "config", "crd", "bases",
+					"global-hub.open-cluster-management.io_managedclustermigrations.yaml"),
 			},
 		},
 		ErrorIfCRDPathMissing: true,
@@ -94,6 +103,12 @@ var _ = BeforeSuite(func() {
 	err = addonapi.AddToScheme(scheme.Scheme)
 	Expect(err).NotTo(HaveOccurred())
 	err = clusterv1.Install(scheme.Scheme)
+	Expect(err).NotTo(HaveOccurred())
+	err = globalhubv1alpha4.AddToScheme(scheme.Scheme)
+	Expect(err).NotTo(HaveOccurred())
+	err = globalhubv1alpha1.AddToScheme(scheme.Scheme)
+	Expect(err).NotTo(HaveOccurred())
+	err = migrationv1alpha1.AddToScheme(scheme.Scheme)
 	Expect(err).NotTo(HaveOccurred())
 
 	m, err := manager.New(testEnv.Config, manager.Options{
@@ -193,6 +208,42 @@ func initializeWebhookInEnvironment() {
 									APIVersions: []string{"v1"},
 									Resources:   []string{"managedclusters"},
 									Scope:       &clusterScope,
+								},
+							},
+						},
+						FailurePolicy: &failedTypeV1,
+						MatchPolicy:   &equivalentTypeV1,
+						SideEffects:   &noSideEffectsV1,
+						ClientConfig: admissionv1.WebhookClientConfig{
+							Service: &admissionv1.ServiceReference{
+								Name:      "multicluster-global-hub-mutator",
+								Namespace: utils.GetDefaultNamespace(),
+								Path:      &webhookPathV1,
+							},
+						},
+						AdmissionReviewVersions: []string{"v1", "v1beta1"},
+					},
+					{
+						// mirrors the guard entry of the shipped
+						// operator/pkg/controllers/webhook/manifests/mutatingwebhookconfiguration.yaml
+						Name: "guard.global-hub.open-cluster-management.io",
+						Rules: []admissionv1.RuleWithOperations{
+							{
+								Operations: []admissionv1.OperationType{"CREATE"},
+								Rule: admissionv1.Rule{
+									APIGroups:   []string{"operator.open-cluster-management.io"},
+									APIVersions: []string{"*"},
+									Resources:   []string{"multiclusterglobalhubs", "multiclusterglobalhubagents"},
+									Scope:       &namespacedScopeV1,
+								},
+							},
+							{
+								Operations: []admissionv1.OperationType{"CREATE"},
+								Rule: admissionv1.Rule{
+									APIGroups:   []string{"global-hub.open-cluster-management.io"},
+									APIVersions: []string{"*"},
+									Resources:   []string{"managedclustermigrations"},
+									Scope:       &namespacedScopeV1,
 								},
 							},
 						},
