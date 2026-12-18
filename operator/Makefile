@@ -1,17 +1,17 @@
 # RELEASE_LINE selects the OLM channel/version family for `make bundle` (e.g. 5.0, 5.1).
 # Override at build time: make bundle RELEASE_LINE=5.1
 # Defaults stay on 5.0 so main→release-* ffwd stays clean. verify-bundle CI must
-# use this default (do not derive RELEASE_LINE from the git branch name): ffwd
-# copies of main still commit 5.0.0-dev. 5.1/5.2 image metadata comes from
-# Tekton RELEASE_CPE / RELEASE_VERSION (see .tekton/*), not from operator/bundle.
+# use this default (do not derive RELEASE_LINE from the git branch name).
+# 5.1/5.2 image metadata comes from Tekton RELEASE_CPE / RELEASE_VERSION (see .tekton/*).
 RELEASE_LINE ?= 5.0
 
 # VERSION defines the project version for the bundle.
-# Update this value when you upgrade the version of your project.
+# On release-5.0 after GA, keep a concrete z-stream (not $(RELEASE_LINE).0-dev) so
+# pre-release bump-version.sh can advance patch releases (5.0.1 → 5.0.2, …).
 # To re-generate a bundle for another specific version without changing the standard setup, you can:
 # - use the VERSION as arg of the bundle target (e.g make bundle VERSION=0.0.2)
 # - use environment variables to overwrite this value (e.g export VERSION=0.0.2)
-VERSION ?= $(RELEASE_LINE).0-dev
+VERSION ?= 5.0.1
 
 # CHANNELS define the bundle channels used in the bundle.
 # Add a new line here if you would like to change its default config. (E.g CHANNELS = "candidate,fast,stable")
