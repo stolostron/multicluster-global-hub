@@ -43,6 +43,10 @@ func (a *admissionHandler) Handle(ctx context.Context, req admission.Request) ad
 	log.Debugf("admission webhook is called, name:%v, namespace:%v, kind:%v, operation:%v", req.Name,
 		req.Namespace, req.Kind.Kind, req.Operation)
 
+	if isGuardedKind(req) {
+		return guardNamespace(req)
+	}
+
 	switch req.Kind.Kind {
 	case "ManagedCluster":
 		return a.handleManagedCluster(ctx, req)

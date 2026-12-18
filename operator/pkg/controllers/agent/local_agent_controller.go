@@ -58,7 +58,7 @@ func StartLocalAgentController(initOption config.ControllerOption) (config.Contr
 	err := ctrl.NewControllerManagedBy(initOption.Manager).
 		Named("local-agent-reconciler").
 		Watches(&v1alpha4.MulticlusterGlobalHub{},
-			&handler.EnqueueRequestForObject{}).
+			&handler.EnqueueRequestForObject{}, builder.WithPredicates(config.MGHPred)).
 		Watches(&clusterv1.ManagedCluster{},
 			&handler.EnqueueRequestForObject{}, builder.WithPredicates(clusterPred)).
 		Watches(&appsv1.Deployment{},

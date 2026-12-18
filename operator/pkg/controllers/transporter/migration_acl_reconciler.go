@@ -24,6 +24,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	migrationv1alpha1 "github.com/stolostron/multicluster-global-hub/operator/api/migration/v1alpha1"
@@ -55,12 +56,22 @@ func (r *MigrationACLReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
+	// Only migrations in the global hub namespace are honored. A ManagedClusterMigration created
+	// elsewhere (for example by a namespace tenant through OLM-aggregated edit rights) must not
+	// grant or revoke Kafka ACLs of managed hubs (CVE-2026-133354).
+	namespace := mgh.GetNamespace()
+	if req.Namespace != namespace {
+		migrationACLLog.Warnw("ignoring ManagedClusterMigration outside the global hub namespace",
+			"migration", req.String(), "globalHubNamespace", namespace)
+		return ctrl.Result{}, nil
+	}
+
 	migration := &migrationv1alpha1.ManagedClusterMigration{}
 	if err := r.Get(ctx, req.NamespacedName, migration); err != nil {
 		if apierrors.IsNotFound(err) {
 			// Migration was deleted; re-sync all managed hub KafkaUsers so revoked ACLs
 			// are cleaned up even though the trigger object's Spec.From is gone.
-			if err := r.syncAllMigrationACLs(ctx, mgh, req.Namespace); err != nil {
+			if err := r.syncAllMigrationACLs(ctx, mgh, namespace); err != nil {
 				return ctrl.Result{}, err
 			}
 			return ctrl.Result{}, nil
@@ -68,10 +79,10 @@ func (r *MigrationACLReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, fmt.Errorf("get ManagedClusterMigration %s: %w", req.NamespacedName, err)
 	}
 
-	if err := r.syncMigrationWriteACLs(ctx, mgh, req.Namespace, migration.Spec.From); err != nil {
+	if err := r.syncMigrationWriteACLs(ctx, mgh, namespace, migration.Spec.From); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.syncMigrationReadACLs(ctx, mgh, req.Namespace, migration.Spec.From, migration.Spec.To); err != nil {
+	if err := r.syncMigrationReadACLs(ctx, mgh, namespace, migration.Spec.From, migration.Spec.To); err != nil {
 		return ctrl.Result{}, err
 	}
 	if migration.Status.Phase == migrationv1alpha1.PhaseDeploying {
@@ -231,7 +242,8 @@ func managedHubFromKafkaUser(user *kafkav1beta2.KafkaUser) (string, bool) {
 func (r *MigrationACLReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("migration-transport-acl").
-		For(&migrationv1alpha1.ManagedClusterMigration{}).
+		For(&migrationv1alpha1.ManagedClusterMigration{},
+			builder.WithPredicates(config.OperatorNamespacePred)).
 		Complete(r)
 }
 

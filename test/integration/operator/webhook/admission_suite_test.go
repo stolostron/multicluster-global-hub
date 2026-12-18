@@ -17,6 +17,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,7 +37,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	migrationv1alpha1 "github.com/stolostron/multicluster-global-hub/operator/api/migration/v1alpha1"
+	globalhubv1alpha1 "github.com/stolostron/multicluster-global-hub/operator/api/operator/v1alpha1"
+	globalhubv1alpha4 "github.com/stolostron/multicluster-global-hub/operator/api/operator/v1alpha4"
 	mgrwebhook "github.com/stolostron/multicluster-global-hub/operator/pkg/webhook"
 	"github.com/stolostron/multicluster-global-hub/pkg/constants"
 	"github.com/stolostron/multicluster-global-hub/pkg/utils"
@@ -52,7 +57,34 @@ var (
 	cancel           context.CancelFunc
 	c                client.Client
 	localClusterName = "renamed-local-cluster"
+
+	// guardRequests records every request for a global hub kind that reached the webhook
+	// server, so tests can prove the namespaceSelector keeps operator-namespace requests away.
+	guardRequests = &requestRecorder{}
 )
+
+// requestRecorder wraps the admission handler and records "Kind/namespace" for the guarded kinds.
+type requestRecorder struct {
+	mu    sync.Mutex
+	inner admission.Handler
+	seen  []string
+}
+
+func (r *requestRecorder) Handle(ctx context.Context, req admission.Request) admission.Response {
+	switch req.Kind.Kind {
+	case "MulticlusterGlobalHub", "MulticlusterGlobalHubAgent", "ManagedClusterMigration":
+		r.mu.Lock()
+		r.seen = append(r.seen, req.Kind.Kind+"/"+req.Namespace)
+		r.mu.Unlock()
+	}
+	return r.inner.Handle(ctx, req)
+}
+
+func (r *requestRecorder) Seen() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.seen...)
+}
 
 func TestControllers(t *testing.T) {
 	RegisterFailHandler(Fail)
@@ -69,7 +101,16 @@ var _ = BeforeSuite(func() {
 	testEnv = &envtest.Environment{
 		CRDInstallOptions: envtest.CRDInstallOptions{
 			Paths: []string{
-				filepath.Join("..", "..", "..", "manifest", "crd"),
+				filepath.Join("..", "..", "..", "manifest", "crd",
+					"0000_00_cluster.open-cluster-management.io_managedclusters.crd.yaml"),
+				filepath.Join("..", "..", "..", "manifest", "crd",
+					"0000_00_agent.open-cluster-management.io_klusterletaddonconfigs_crd.yaml"),
+				filepath.Join("..", "..", "..", "..", "operator", "config", "crd", "bases",
+					"operator.open-cluster-management.io_multiclusterglobalhubs.yaml"),
+				filepath.Join("..", "..", "..", "..", "operator", "config", "crd", "bases",
+					"operator.open-cluster-management.io_multiclusterglobalhubagents.yaml"),
+				filepath.Join("..", "..", "..", "..", "operator", "config", "crd", "bases",
+					"global-hub.open-cluster-management.io_managedclustermigrations.yaml"),
 			},
 			MaxTime: 1 * time.Minute,
 		},
@@ -92,6 +133,9 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	err = clusterv1.AddToScheme(scheme.Scheme)
 	Expect(err).NotTo(HaveOccurred())
+	Expect(globalhubv1alpha4.AddToScheme(scheme.Scheme)).To(Succeed())
+	Expect(globalhubv1alpha1.AddToScheme(scheme.Scheme)).To(Succeed())
+	Expect(migrationv1alpha1.AddToScheme(scheme.Scheme)).To(Succeed())
 
 	m, err := manager.New(testEnv.Config, manager.Options{
 		WebhookServer: webhook.NewServer(webhook.Options{
@@ -110,8 +154,9 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 
 	server := m.GetWebhookServer()
+	guardRequests.inner = mgrwebhook.NewAdmissionHandler(m.GetClient(), m.GetScheme())
 	server.Register("/mutating", &webhook.Admission{
-		Handler: mgrwebhook.NewAdmissionHandler(m.GetClient(), m.GetScheme()),
+		Handler: guardRequests,
 	})
 
 	ctx, cancel = context.WithCancel(context.Background())
@@ -192,8 +237,58 @@ func initializeWebhookInEnvironment() {
 						},
 						AdmissionReviewVersions: []string{"v1", "v1beta1"},
 					},
+					namespaceGuardWebhook(&webhookPathV1),
 				},
 			},
 		},
+	}
+}
+
+// namespaceGuardWebhook mirrors the namespace-guard entry rendered by the operator in
+// operator/pkg/controllers/webhook/manifests/mutatingwebhookconfiguration.yaml (asserted by
+// TestRenderedNamespaceGuard): CREATE only, fail closed, and excluding the operator namespace.
+func namespaceGuardWebhook(path *string) admissionv1.MutatingWebhook {
+	namespacedScope := admissionv1.NamespacedScope
+	failClosed := admissionv1.Fail
+	equivalent := admissionv1.Equivalent
+	noSideEffects := admissionv1.SideEffectClassNone
+	return admissionv1.MutatingWebhook{
+		Name: "namespace-guard.global-hub.open-cluster-management.io",
+		NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+			Key:      "kubernetes.io/metadata.name",
+			Operator: metav1.LabelSelectorOpNotIn,
+			Values:   []string{utils.GetDefaultNamespace()},
+		}}},
+		Rules: []admissionv1.RuleWithOperations{
+			{
+				Operations: []admissionv1.OperationType{admissionv1.Create},
+				Rule: admissionv1.Rule{
+					APIGroups:   []string{"operator.open-cluster-management.io"},
+					APIVersions: []string{"*"},
+					Resources:   []string{"multiclusterglobalhubs", "multiclusterglobalhubagents"},
+					Scope:       &namespacedScope,
+				},
+			},
+			{
+				Operations: []admissionv1.OperationType{admissionv1.Create},
+				Rule: admissionv1.Rule{
+					APIGroups:   []string{"global-hub.open-cluster-management.io"},
+					APIVersions: []string{"*"},
+					Resources:   []string{"managedclustermigrations"},
+					Scope:       &namespacedScope,
+				},
+			},
+		},
+		FailurePolicy: &failClosed,
+		MatchPolicy:   &equivalent,
+		SideEffects:   &noSideEffects,
+		ClientConfig: admissionv1.WebhookClientConfig{
+			Service: &admissionv1.ServiceReference{
+				Name:      "multicluster-global-hub-webhook",
+				Namespace: utils.GetDefaultNamespace(),
+				Path:      path,
+			},
+		},
+		AdmissionReviewVersions: []string{"v1", "v1beta1"},
 	}
 }
