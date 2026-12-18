@@ -9,9 +9,13 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/restmapper"
+	"k8s.io/client-go/util/retry"
 	addonv1alpha1 "open-cluster-management.io/api/addon/v1alpha1"
 	clusterv1beta1 "open-cluster-management.io/api/cluster/v1beta1"
 	clusterv1beta2 "open-cluster-management.io/api/cluster/v1beta2"
@@ -130,6 +134,17 @@ func (r *WebhookReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err = utils.ManipulateGlobalHubObjects(webhookObjects, mgh, hohDeployer, mapper, r.GetScheme()); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to create/update webhook objects: %v", err)
 	}
+
+	// the deployer treats fields missing from the rendered manifest as derivatives, so
+	// selectors added to the live webhook entries would survive a reconcile - repair them
+	for _, object := range webhookObjects {
+		if object.GetKind() == "MutatingWebhookConfiguration" {
+			if err := r.clearUnexpectedWebhookSelectors(ctx, object); err != nil {
+				return ctrl.Result{}, fmt.Errorf("failed to clear the unexpected webhook selectors: %v", err)
+			}
+			break
+		}
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -206,6 +221,85 @@ var webhookPred = predicate.Funcs{
 		return e.Object.GetLabels()[constants.GlobalHubOwnerLabelKey] ==
 			constants.GHOperatorOwnerLabelVal
 	},
+}
+
+// clearUnexpectedWebhookSelectors repairs selector drift on the live MutatingWebhookConfiguration.
+// HoHDeployer.deployExisting falls back to a DeepDerivative comparison, so a
+// NamespaceSelector or ObjectSelector added to a live webhook entry - which silently
+// disables the admission guard by excluding tenant namespaces - is treated as a
+// derivative and never reverted by the deploy. Restore every selector to the value of
+// the rendered manifest (nil in practice, but read rather than assumed). Never touch
+// ClientConfig.CABundle or any other field. A NotFound live object is not an error,
+// because the deploy just created or will create it. Conflicts are retried, since the
+// service-ca controller writes caBundle into the same object.
+func (r *WebhookReconciler) clearUnexpectedWebhookSelectors(ctx context.Context,
+	desired *unstructured.Unstructured,
+) error {
+	if desired == nil {
+		return nil
+	}
+	desiredConfiguration := &admissionregistrationv1.MutatingWebhookConfiguration{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(desired.Object, desiredConfiguration); err != nil {
+		return fmt.Errorf("failed to convert the rendered MutatingWebhookConfiguration: %v", err)
+	}
+
+	var cleared []string
+	clearSelectors := func(live *admissionregistrationv1.MutatingWebhookConfiguration) []string {
+		cleared = cleared[:0]
+		for i := range live.Webhooks {
+			liveWebhook := &live.Webhooks[i]
+			var desiredWebhook *admissionregistrationv1.MutatingWebhook
+			for j := range desiredConfiguration.Webhooks {
+				if desiredConfiguration.Webhooks[j].Name == liveWebhook.Name {
+					desiredWebhook = &desiredConfiguration.Webhooks[j]
+					break
+				}
+			}
+			// entries that the rendered manifest does not know are not ours to modify
+			if desiredWebhook == nil {
+				continue
+			}
+			if desiredWebhook.NamespaceSelector == nil && liveWebhook.NamespaceSelector != nil {
+				cleared = append(cleared, fmt.Sprintf("%s (namespaceSelector)", liveWebhook.Name))
+				liveWebhook.NamespaceSelector = nil
+			}
+			if desiredWebhook.ObjectSelector == nil && liveWebhook.ObjectSelector != nil {
+				cleared = append(cleared, fmt.Sprintf("%s (objectSelector)", liveWebhook.Name))
+				liveWebhook.ObjectSelector = nil
+			}
+		}
+		return cleared
+	}
+
+	liveConfiguration := &admissionregistrationv1.MutatingWebhookConfiguration{}
+	if err := r.c.Get(ctx, types.NamespacedName{Name: desiredConfiguration.Name}, liveConfiguration); err != nil {
+		if errors.IsNotFound(err) {
+			// the deploy just created or will create the object
+			return nil
+		}
+		return err
+	}
+	if len(clearSelectors(liveConfiguration)) == 0 {
+		return nil
+	}
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		// re-read before every attempt, the service-ca controller writes caBundle
+		// into the same object and may have bumped the resourceVersion
+		if err := r.c.Get(ctx, types.NamespacedName{Name: desiredConfiguration.Name}, liveConfiguration); err != nil {
+			return err
+		}
+		if len(clearSelectors(liveConfiguration)) == 0 {
+			return nil
+		}
+		return r.c.Update(ctx, liveConfiguration)
+	})
+	if err != nil {
+		return err
+	}
+	if len(cleared) > 0 {
+		log.Infof("cleared the unexpected selectors of the webhook entries: %v", cleared)
+	}
+	return nil
 }
 
 func (r *WebhookReconciler) pruneWebhookResources(ctx context.Context, namespaces string) error {
