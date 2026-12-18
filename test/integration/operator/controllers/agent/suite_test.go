@@ -77,6 +77,10 @@ var _ = BeforeSuite(func() {
 			Paths: []string{
 				filepath.Join("..", "..", "..", "..", "..", "operator", "config", "crd", "bases",
 					"operator.open-cluster-management.io_multiclusterglobalhubs.yaml"),
+				filepath.Join("..", "..", "..", "..", "..", "operator", "config", "crd", "bases",
+					"operator.open-cluster-management.io_multiclusterglobalhubagents.yaml"),
+				filepath.Join("..", "..", "..", "..", "..", "operator", "config", "crd", "bases",
+					"global-hub.open-cluster-management.io_managedclustermigrations.yaml"),
 				filepath.Join(crdBase, "0000_00_cluster.open-cluster-management.io_managedclusters.crd.yaml"),
 				filepath.Join(crdBase, "0000_00_addon.open-cluster-management.io_clustermanagementaddons.crd.yaml"),
 				filepath.Join(crdBase, "0000_01_addon.open-cluster-management.io_managedclusteraddons.crd.yaml"),

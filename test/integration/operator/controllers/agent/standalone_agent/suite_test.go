@@ -61,7 +61,11 @@ var _ = BeforeSuite(func() {
 		CRDInstallOptions: envtest.CRDInstallOptions{
 			Paths: []string{
 				filepath.Join("..", "..", "..", "..", "..", "..", "operator", "config", "crd", "bases",
+					"operator.open-cluster-management.io_multiclusterglobalhubs.yaml"),
+				filepath.Join("..", "..", "..", "..", "..", "..", "operator", "config", "crd", "bases",
 					"operator.open-cluster-management.io_multiclusterglobalhubagents.yaml"),
+				filepath.Join("..", "..", "..", "..", "..", "..", "operator", "config", "crd", "bases",
+					"global-hub.open-cluster-management.io_managedclustermigrations.yaml"),
 				filepath.Join("..", "..", "..", "..", "..", "manifest", "crd",
 					"0000_03_config.openshift.io_infrastructures.crd.yaml"),
 			},
