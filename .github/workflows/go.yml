@@ -46,15 +46,17 @@ jobs:
         run: cd operator && make bundle
 
       - name: compare bundle with stolostron/multicluster-global-hub-operator-bundle
+        shell: bash
         run: |
-          # This comparation ensures the bundle keeps consistent.
-          # ignore createdAt updated in csv by `make bundle`
-          git checkout . -f
-          # clone multicluster-global-hub-operator-bundle repo
-          git clone https://github.com/stolostron/multicluster-global-hub-operator-bundle.git -b release-1.7
-
-          # compare the bundle dir
-          diff -I 'createdAt' -ruN operator/bundle multicluster-global-hub-operator-bundle/bundle
+          # Compare committed files only, not what make bundle generated in the worktree.
+          comparison_dir=$(mktemp -d)
+          trap 'rm -rf -- "$comparison_dir"' EXIT
+          git archive HEAD -- operator/bundle | tar -xf - -C "$comparison_dir"
+          git clone --depth 1 --branch release-1.7 \
+            https://github.com/stolostron/multicluster-global-hub-operator-bundle.git \
+            "$comparison_dir/downstream"
+          python3 .github/scripts/verify-art-bundle.py \
+            "$comparison_dir/operator/bundle" "$comparison_dir/downstream/bundle"
 
   scorecard-test:
     name: bundle scorecard test
