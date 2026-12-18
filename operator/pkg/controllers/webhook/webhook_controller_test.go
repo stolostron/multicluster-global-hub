@@ -1,5 +1,18 @@
-// Copyright (c) 2026 Red Hat, Inc.
-// Copyright Contributors to the Open Cluster Management project
+/*
+Copyright 2026 Red Hat, Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
 
 package webhook
 
@@ -20,7 +33,8 @@ func ownerLabels() map[string]string {
 }
 
 func mutatingWebhookConfiguration(webhooks []admissionregistrationv1.MutatingWebhook,
-	labels map[string]string) *admissionregistrationv1.MutatingWebhookConfiguration {
+	labels map[string]string,
+) *admissionregistrationv1.MutatingWebhookConfiguration {
 	return &admissionregistrationv1.MutatingWebhookConfiguration{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "multicluster-global-hub-mutating",
@@ -237,7 +251,8 @@ func TestWebhookPredUpdate(t *testing.T) {
 				ObjectNew: tt.new,
 			})
 			if got != tt.want {
-				t.Errorf("expected %v, got %v", tt.want, got)
+				t.Errorf("%s: webhookPred.UpdateFunc must return %v (drift on the owned "+
+					"MutatingWebhookConfiguration must reconcile), got %v", tt.name, tt.want, got)
 			}
 		})
 	}
@@ -279,7 +294,8 @@ func TestWebhookPredCreate(t *testing.T) {
 				Object: tt.object,
 			})
 			if got != tt.want {
-				t.Errorf("expected %v, got %v", tt.want, got)
+				t.Errorf("%s: webhookPred.CreateFunc must return %v (a first observation of the "+
+					"webhook configuration never enqueues a reconcile), got %v", tt.name, tt.want, got)
 			}
 		})
 	}
@@ -309,7 +325,8 @@ func TestWebhookPredDelete(t *testing.T) {
 				Object: tt.object,
 			})
 			if got != tt.want {
-				t.Errorf("expected %v, got %v", tt.want, got)
+				t.Errorf("%s: webhookPred.DeleteFunc must return %v (only deleting an owned "+
+					"webhook configuration enqueues a reconcile), got %v", tt.name, tt.want, got)
 			}
 		})
 	}

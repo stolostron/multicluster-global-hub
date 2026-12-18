@@ -1,5 +1,18 @@
-// Copyright (c) 2026 Red Hat, Inc.
-// Copyright Contributors to the Open Cluster Management project
+/*
+Copyright 2026 Red Hat, Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
 
 package webhook_test
 
@@ -37,7 +50,8 @@ var _ = Describe("Admission guard", Ordered, func() {
 			},
 		})
 		if err != nil {
-			Expect(apierrors.IsAlreadyExists(err)).To(BeTrue())
+			Expect(apierrors.IsAlreadyExists(err)).To(BeTrue(),
+				"a failed tenant namespace create may only be an AlreadyExists, anything else must fail the suite")
 		}
 
 		DeferCleanup(func() {
@@ -49,7 +63,8 @@ var _ = Describe("Admission guard", Ordered, func() {
 			})
 			if err != nil {
 				// tolerate NotFound: envtest keeps namespaces Terminating
-				Expect(apierrors.IsNotFound(err)).To(BeTrue())
+				Expect(apierrors.IsNotFound(err)).To(BeTrue(),
+					"a failed tenant namespace delete may only be a NotFound, anything else must fail the suite")
 			}
 		})
 	})
@@ -63,9 +78,13 @@ var _ = Describe("Admission guard", Ordered, func() {
 			},
 		}
 		err := c.Create(ctx, tenantMgh, &client.CreateOptions{})
-		Expect(err).To(HaveOccurred())
-		Expect(apierrors.IsForbidden(err)).To(BeTrue())
-		Expect(err.Error()).To(ContainSubstring(`must be created in namespace "` + utils.GetDefaultNamespace() + `"`))
+		Expect(err).To(HaveOccurred(),
+			"the guard must reject the create of a MulticlusterGlobalHub in a tenant namespace")
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(),
+			"the denial must come from the admission guard, not from schema validation or RBAC")
+		Expect(err.Error()).To(ContainSubstring(`must be created in namespace "`+utils.GetDefaultNamespace()+`"`),
+			"the denial message must name the operator namespace, so the guard message is distinguishable "+
+				"from any other API rejection")
 	})
 
 	It("should deny a MulticlusterGlobalHubAgent created in a tenant namespace", func() {
@@ -77,9 +96,13 @@ var _ = Describe("Admission guard", Ordered, func() {
 			},
 		}
 		err := c.Create(ctx, tenantMgha, &client.CreateOptions{})
-		Expect(err).To(HaveOccurred())
-		Expect(apierrors.IsForbidden(err)).To(BeTrue())
-		Expect(err.Error()).To(ContainSubstring(`must be created in namespace "` + utils.GetDefaultNamespace() + `"`))
+		Expect(err).To(HaveOccurred(),
+			"the guard must reject the create of a MulticlusterGlobalHubAgent in a tenant namespace")
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(),
+			"the denial must come from the admission guard, not from schema validation or RBAC")
+		Expect(err.Error()).To(ContainSubstring(`must be created in namespace "`+utils.GetDefaultNamespace()+`"`),
+			"the denial message must name the operator namespace, so the guard message is distinguishable "+
+				"from any other API rejection")
 	})
 
 	It("should deny a ManagedClusterMigration created in a tenant namespace", func() {
@@ -96,9 +119,13 @@ var _ = Describe("Admission guard", Ordered, func() {
 			},
 		}
 		err := c.Create(ctx, tenantMcm, &client.CreateOptions{})
-		Expect(err).To(HaveOccurred())
-		Expect(apierrors.IsForbidden(err)).To(BeTrue())
-		Expect(err.Error()).To(ContainSubstring(`may only be created in namespace "` + utils.GetDefaultNamespace() + `"`))
+		Expect(err).To(HaveOccurred(),
+			"the guard must reject the create of a ManagedClusterMigration in a tenant namespace")
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(),
+			"the denial must come from the admission guard, not from schema validation or RBAC")
+		Expect(err.Error()).To(ContainSubstring(`may only be created in namespace "`+utils.GetDefaultNamespace()+`"`),
+			"the denial message must name the operator namespace, so the guard message is distinguishable "+
+				"from any other API rejection")
 	})
 
 	It("should admit a ManagedClusterMigration with an arbitrary name in the operator namespace", func() {
@@ -114,11 +141,14 @@ var _ = Describe("Admission guard", Ordered, func() {
 				To:                      "target-hub",
 			},
 		}
-		Expect(c.Create(ctx, mcm, &client.CreateOptions{})).To(Succeed())
+		Expect(c.Create(ctx, mcm, &client.CreateOptions{})).To(Succeed(),
+			"a valid ManagedClusterMigration in the operator namespace must be admitted: "+
+				"the guard only restricts the namespace, not the name")
 
 		DeferCleanup(func() {
 			By("By deleting the admitted ManagedClusterMigration")
-			Expect(c.Delete(ctx, mcm, &client.DeleteOptions{})).To(Succeed())
+			Expect(c.Delete(ctx, mcm, &client.DeleteOptions{})).To(Succeed(),
+				"the admitted ManagedClusterMigration must be deletable, so later specs start from a clean state")
 		})
 	})
 
@@ -130,11 +160,14 @@ var _ = Describe("Admission guard", Ordered, func() {
 				Namespace: utils.GetDefaultNamespace(),
 			},
 		}
-		Expect(c.Create(ctx, mgh, &client.CreateOptions{})).To(Succeed())
+		Expect(c.Create(ctx, mgh, &client.CreateOptions{})).To(Succeed(),
+			"the canonical MulticlusterGlobalHub in the operator namespace must be admitted: "+
+				"a supported install must keep working")
 
 		DeferCleanup(func() {
 			By("By deleting the admitted MulticlusterGlobalHub")
-			Expect(c.Delete(ctx, mgh, &client.DeleteOptions{})).To(Succeed())
+			Expect(c.Delete(ctx, mgh, &client.DeleteOptions{})).To(Succeed(),
+				"the admitted MulticlusterGlobalHub must be deletable, so later specs start from a clean state")
 		})
 	})
 
@@ -147,9 +180,14 @@ var _ = Describe("Admission guard", Ordered, func() {
 			},
 		}
 		err := c.Create(ctx, rogueMgh, &client.CreateOptions{})
-		Expect(err).To(HaveOccurred())
-		Expect(apierrors.IsForbidden(err)).To(BeTrue())
-		Expect(err.Error()).To(ContainSubstring(`only one MulticlusterGlobalHub named "multiclusterglobalhub"`))
+		Expect(err).To(HaveOccurred(),
+			"the guard must reject a MulticlusterGlobalHub with a non-canonical name, even in the "+
+				"operator namespace")
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(),
+			"the denial must come from the admission guard, not from schema validation or RBAC")
+		Expect(err.Error()).To(ContainSubstring(`only one MulticlusterGlobalHub named "multiclusterglobalhub"`),
+			"the denial message must name the canonical name, so the guard message is distinguishable "+
+				"from any other API rejection")
 	})
 
 	It("should deny a MulticlusterGlobalHub created with a generateName in the operator namespace", func() {
@@ -161,9 +199,13 @@ var _ = Describe("Admission guard", Ordered, func() {
 			},
 		}
 		err := c.Create(ctx, generatedMgh, &client.CreateOptions{})
-		Expect(err).To(HaveOccurred())
-		Expect(apierrors.IsForbidden(err)).To(BeTrue())
-		Expect(err.Error()).To(ContainSubstring(`only one MulticlusterGlobalHub named "multiclusterglobalhub"`))
+		Expect(err).To(HaveOccurred(),
+			"the guard must reject a generateName create: an empty name can never equal the canonical name")
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(),
+			"the denial must come from the admission guard, not from schema validation or RBAC")
+		Expect(err.Error()).To(ContainSubstring(`only one MulticlusterGlobalHub named "multiclusterglobalhub"`),
+			"the denial message must name the canonical name, so the guard message is distinguishable "+
+				"from any other API rejection")
 	})
 
 	It("should admit the canonical MulticlusterGlobalHubAgent in the operator namespace", func() {
@@ -174,13 +216,16 @@ var _ = Describe("Admission guard", Ordered, func() {
 				Namespace: utils.GetDefaultNamespace(),
 			},
 		}
-		Expect(c.Create(ctx, mgha, &client.CreateOptions{})).To(Succeed())
+		Expect(c.Create(ctx, mgha, &client.CreateOptions{})).To(Succeed(),
+			"the canonical MulticlusterGlobalHubAgent in the operator namespace must be admitted: "+
+				"a supported install must keep working")
 
 		DeferCleanup(func() {
 			By("By deleting the admitted MulticlusterGlobalHubAgent")
 			err := c.Delete(ctx, mgha, &client.DeleteOptions{})
 			if err != nil {
-				Expect(apierrors.IsNotFound(err)).To(BeTrue())
+				Expect(apierrors.IsNotFound(err)).To(BeTrue(),
+					"a failed cleanup may only be a NotFound if the object is already gone")
 			}
 		})
 	})
@@ -200,9 +245,13 @@ var _ = Describe("Admission guard", Ordered, func() {
 		// a server-side apply of a non-existent object is a CREATE admission, so the
 		// guard must deny it like any other create
 		err := c.Patch(ctx, tenantMgh, client.Apply, client.FieldOwner("guard-test"), client.ForceOwnership)
-		Expect(err).To(HaveOccurred())
-		Expect(apierrors.IsForbidden(err)).To(BeTrue())
-		Expect(err.Error()).To(ContainSubstring(`must be created in namespace "` + utils.GetDefaultNamespace() + `"`))
+		Expect(err).To(HaveOccurred(),
+			"the guard must reject a server-side apply into a tenant namespace, because it is a CREATE admission")
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(),
+			"the denial must come from the admission guard, not from schema validation or RBAC")
+		Expect(err.Error()).To(ContainSubstring(`must be created in namespace "`+utils.GetDefaultNamespace()+`"`),
+			"the denial message must name the operator namespace, so the guard message is distinguishable "+
+				"from any other API rejection")
 	})
 
 	It("should deny a dry-run create of a MulticlusterGlobalHub in a tenant namespace", func() {
@@ -216,12 +265,17 @@ var _ = Describe("Admission guard", Ordered, func() {
 		// dry-run creates still run through the admission chain, so the guard must
 		// deny them without persisting anything
 		err := c.Create(ctx, tenantMgh, &client.CreateOptions{DryRun: []string{metav1.DryRunAll}})
-		Expect(err).To(HaveOccurred())
-		Expect(apierrors.IsForbidden(err)).To(BeTrue())
-		Expect(err.Error()).To(ContainSubstring(`must be created in namespace "` + utils.GetDefaultNamespace() + `"`))
+		Expect(err).To(HaveOccurred(),
+			"the guard must reject a dry-run create in a tenant namespace: dry-run still passes through admission")
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(),
+			"the denial must come from the admission guard, not from schema validation or RBAC")
+		Expect(err.Error()).To(ContainSubstring(`must be created in namespace "`+utils.GetDefaultNamespace()+`"`),
+			"the denial message must name the operator namespace, so the guard message is distinguishable "+
+				"from any other API rejection")
 
 		By("By checking the dry-run create persisted nothing")
 		err = c.Get(ctx, client.ObjectKeyFromObject(tenantMgh), &globalhubv1alpha4.MulticlusterGlobalHub{})
-		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(),
+			"a denied dry-run create must not have persisted the tenant MulticlusterGlobalHub")
 	})
 })

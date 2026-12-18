@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 Red Hat, Inc.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -52,7 +52,8 @@ var _ = Describe("cache scoping", Ordered, func() {
 			},
 		})
 		if err != nil {
-			Expect(errors.IsAlreadyExists(err)).To(BeTrue())
+			Expect(errors.IsAlreadyExists(err)).To(BeTrue(),
+				"a failed tenant namespace create may only be an AlreadyExists, anything else must fail the suite")
 		}
 
 		DeferCleanup(func() {
@@ -65,7 +66,8 @@ var _ = Describe("cache scoping", Ordered, func() {
 			if err != nil {
 				// tolerate NotFound: envtest keeps namespaces Terminating, so an
 				// earlier cleanup may have removed it already
-				Expect(errors.IsNotFound(err)).To(BeTrue())
+				Expect(errors.IsNotFound(err)).To(BeTrue(),
+					"a failed tenant namespace delete may only be a NotFound, anything else must fail the suite")
 			}
 		})
 	})
@@ -78,20 +80,25 @@ var _ = Describe("cache scoping", Ordered, func() {
 				Namespace: tenantNamespace,
 			},
 		}
-		Expect(runtimeClient.Create(ctx, tenantMgh)).Should(Succeed())
+		Expect(runtimeClient.Create(ctx, tenantMgh)).Should(Succeed(),
+			"the misplaced MulticlusterGlobalHub must be creatable through the direct client, "+
+				"so the scoped-cache assertion below observes a real tenant object")
 
 		DeferCleanup(func() {
 			By("By cleaning up the misplaced MulticlusterGlobalHub")
 			err := runtimeClient.Delete(ctx, tenantMgh)
 			if err != nil {
-				Expect(errors.IsNotFound(err)).To(BeTrue())
+				Expect(errors.IsNotFound(err)).To(BeTrue(),
+					"a failed cleanup may only be a NotFound if the object is already gone")
 			}
 			Eventually(func() bool {
 				return errors.IsNotFound(runtimeClient.Get(ctx, types.NamespacedName{
 					Namespace: tenantNamespace,
 					Name:      tenantMgh.Name,
 				}, &globalhubv1alpha4.MulticlusterGlobalHub{}))
-			}, time.Second*10, time.Second*1).Should(BeTrue())
+			}, time.Second*10, time.Second*1).Should(BeTrue(),
+				"the misplaced MulticlusterGlobalHub must be gone before the suite ends, "+
+					"so later runs are unaffected")
 		})
 
 		By("By checking the operator cache only reports the MulticlusterGlobalHub of the operator namespace")
@@ -108,7 +115,10 @@ var _ = Describe("cache scoping", Ordered, func() {
 			// the returned instance is always the one of the operator namespace
 			// (the suite instance named MGHName), never the tenant one
 			return existingMGH.Namespace == utils.GetDefaultNamespace() && existingMGH.Name == MGHName
-		}, time.Second*5, time.Second*1).Should(BeTrue())
+		}, time.Second*5, time.Second*1).Should(BeTrue(),
+			"GetMulticlusterGlobalHub must keep returning the MulticlusterGlobalHub of the operator namespace "+
+				"("+utils.GetDefaultNamespace()+"/"+MGHName+") and never the tenant one, "+
+				"while the tenant instance exists")
 	})
 
 	It("Should ignore a misplaced MulticlusterGlobalHubAgent created outside the operator namespace", func() {
@@ -119,20 +129,25 @@ var _ = Describe("cache scoping", Ordered, func() {
 				Namespace: tenantNamespace,
 			},
 		}
-		Expect(runtimeClient.Create(ctx, tenantMgha)).Should(Succeed())
+		Expect(runtimeClient.Create(ctx, tenantMgha)).Should(Succeed(),
+			"the misplaced MulticlusterGlobalHubAgent must be creatable through the direct client, "+
+				"so the scoped-cache assertion below observes a real tenant object")
 
 		DeferCleanup(func() {
 			By("By cleaning up the misplaced MulticlusterGlobalHubAgent")
 			err := runtimeClient.Delete(ctx, tenantMgha)
 			if err != nil {
-				Expect(errors.IsNotFound(err)).To(BeTrue())
+				Expect(errors.IsNotFound(err)).To(BeTrue(),
+					"a failed cleanup may only be a NotFound if the object is already gone")
 			}
 			Eventually(func() bool {
 				return errors.IsNotFound(runtimeClient.Get(ctx, types.NamespacedName{
 					Namespace: tenantNamespace,
 					Name:      tenantMgha.Name,
 				}, &globalhubv1alpha1.MulticlusterGlobalHubAgent{}))
-			}, time.Second*10, time.Second*1).Should(BeTrue())
+			}, time.Second*10, time.Second*1).Should(BeTrue(),
+				"the misplaced MulticlusterGlobalHubAgent must be gone before the suite ends, "+
+					"so later runs are unaffected")
 		})
 
 		By("By checking the operator cache never reports the tenant MulticlusterGlobalHubAgent")
@@ -146,7 +161,9 @@ var _ = Describe("cache scoping", Ordered, func() {
 				return false
 			}
 			return existingMGHA == nil || existingMGHA.Namespace == utils.GetDefaultNamespace()
-		}, time.Second*5, time.Second*1).Should(BeTrue())
+		}, time.Second*5, time.Second*1).Should(BeTrue(),
+			"GetMulticlusterGlobalHubAgent must never report the tenant MulticlusterGlobalHubAgent: "+
+				"the scoped cache can only see the operator namespace "+utils.GetDefaultNamespace())
 	})
 
 	It("Should ignore a misplaced ManagedClusterMigration created outside the operator namespace", func() {
@@ -162,20 +179,25 @@ var _ = Describe("cache scoping", Ordered, func() {
 				To:                      "target-hub",
 			},
 		}
-		Expect(runtimeClient.Create(ctx, tenantMcm)).Should(Succeed())
+		Expect(runtimeClient.Create(ctx, tenantMcm)).Should(Succeed(),
+			"the misplaced ManagedClusterMigration must be creatable through the direct client, "+
+				"so the scoped-cache assertion below observes a real tenant object")
 
 		DeferCleanup(func() {
 			By("By cleaning up the misplaced ManagedClusterMigration")
 			err := runtimeClient.Delete(ctx, tenantMcm)
 			if err != nil {
-				Expect(errors.IsNotFound(err)).To(BeTrue())
+				Expect(errors.IsNotFound(err)).To(BeTrue(),
+					"a failed cleanup may only be a NotFound if the object is already gone")
 			}
 			Eventually(func() bool {
 				return errors.IsNotFound(runtimeClient.Get(ctx, types.NamespacedName{
 					Namespace: tenantNamespace,
 					Name:      tenantMcm.Name,
 				}, &migrationv1alpha1.ManagedClusterMigration{}))
-			}, time.Second*10, time.Second*1).Should(BeTrue())
+			}, time.Second*10, time.Second*1).Should(BeTrue(),
+				"the misplaced ManagedClusterMigration must be gone before the suite ends, "+
+					"so later runs are unaffected")
 		})
 
 		By("By checking a cluster-wide list through the operator cache never contains the tenant one")
@@ -190,7 +212,9 @@ var _ = Describe("cache scoping", Ordered, func() {
 				}
 			}
 			return true
-		}, time.Second*5, time.Second*1).Should(BeTrue())
+		}, time.Second*5, time.Second*1).Should(BeTrue(),
+			"a cluster-wide List of ManagedClusterMigration through the scoped cache must never contain "+
+				"the tenant instance in "+tenantNamespace)
 	})
 
 	It("Should fail a list that explicitly requests a namespace unknown to the cache", func() {
@@ -201,13 +225,16 @@ var _ = Describe("cache scoping", Ordered, func() {
 				Namespace: tenantNamespace,
 			},
 		}
-		Expect(runtimeClient.Create(ctx, tenantMgh)).Should(Succeed())
+		Expect(runtimeClient.Create(ctx, tenantMgh)).Should(Succeed(),
+			"the misplaced MulticlusterGlobalHub must be creatable through the direct client, "+
+				"so the list below could leak it if the cache were not scoped")
 
 		DeferCleanup(func() {
 			By("By cleaning up the misplaced MulticlusterGlobalHub")
 			err := runtimeClient.Delete(ctx, tenantMgh)
 			if err != nil {
-				Expect(errors.IsNotFound(err)).To(BeTrue())
+				Expect(errors.IsNotFound(err)).To(BeTrue(),
+					"a failed cleanup may only be a NotFound if the object is already gone")
 			}
 		})
 
@@ -218,8 +245,12 @@ var _ = Describe("cache scoping", Ordered, func() {
 		// namespace, instead of silently returning an empty or partial list.
 		mghList := &globalhubv1alpha4.MulticlusterGlobalHubList{}
 		err := mgr.GetClient().List(ctx, mghList, client.InNamespace(tenantNamespace))
-		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("unknown namespace for the cache"))
-		Expect(err.Error()).To(ContainSubstring(tenantNamespace))
+		Expect(err).To(HaveOccurred(),
+			"listing a namespace unknown to the scoped cache must fail loudly instead of "+
+				"returning an empty or partial list that hides the tenant object")
+		Expect(err.Error()).To(ContainSubstring("unknown namespace for the cache"),
+			"the cache error must name the cache scoping as the cause")
+		Expect(err.Error()).To(ContainSubstring(tenantNamespace),
+			"the cache error must name the requested tenant namespace")
 	})
 })

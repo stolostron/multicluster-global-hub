@@ -105,11 +105,14 @@ var _ = BeforeSuite(func() {
 	err = clusterv1.Install(scheme.Scheme)
 	Expect(err).NotTo(HaveOccurred())
 	err = globalhubv1alpha4.AddToScheme(scheme.Scheme)
-	Expect(err).NotTo(HaveOccurred())
+	Expect(err).NotTo(HaveOccurred(),
+		"the MulticlusterGlobalHub types must be registered on the test scheme, so the client can create them")
 	err = globalhubv1alpha1.AddToScheme(scheme.Scheme)
-	Expect(err).NotTo(HaveOccurred())
+	Expect(err).NotTo(HaveOccurred(),
+		"the MulticlusterGlobalHubAgent types must be registered on the test scheme, so the client can create them")
 	err = migrationv1alpha1.AddToScheme(scheme.Scheme)
-	Expect(err).NotTo(HaveOccurred())
+	Expect(err).NotTo(HaveOccurred(),
+		"the ManagedClusterMigration types must be registered on the test scheme, so the client can create them")
 
 	m, err := manager.New(testEnv.Config, manager.Options{
 		WebhookServer: webhook.NewServer(webhook.Options{
