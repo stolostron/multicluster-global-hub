@@ -73,7 +73,13 @@ func NewMigrationController(client client.Client, producer transport.Producer,
 // SetupWithManager sets up the controller with the Manager.
 func (m *ClusterMigrationController) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).Named("migration-ctrl").
-		For(&migrationv1alpha1.ManagedClusterMigration{}).
+		// Only migrations in the global hub namespace are processed. OLM aggregates create rights on
+		// ManagedClusterMigration into the default admin/edit roles, so a namespace tenant can create
+		// one anywhere; those must not trigger reconciles (CVE-2026-133354).
+		For(&migrationv1alpha1.ManagedClusterMigration{},
+			builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
+				return obj.GetNamespace() == utils.GetDefaultNamespace()
+			}))).
 		Watches(&v1beta1.ManagedServiceAccount{},
 			handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
 				return []reconcile.Request{
