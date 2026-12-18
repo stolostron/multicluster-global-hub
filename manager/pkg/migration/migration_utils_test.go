@@ -414,6 +414,29 @@ func TestHandleRollbackRetryRequest(t *testing.T) {
 			expectedRequeue: false,
 			expectedPhase:   migrationv1alpha1.PhaseFailed,
 		},
+		{
+			// CVE-2026-133354: migrations outside the global hub namespace are never processed
+			name: "Failed migration with rollback annotation outside the global hub namespace - should be ignored",
+			migration: &migrationv1alpha1.ManagedClusterMigration{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-migration",
+					Namespace: "tenant-ns",
+					UID:       types.UID("test-uid-5"),
+					Annotations: map[string]string{
+						constants.MigrationRequestAnnotationKey: constants.MigrationRollbackAnnotationValue,
+					},
+				},
+				Spec: migrationv1alpha1.ManagedClusterMigrationSpec{
+					From: "hub1",
+					To:   "hub2",
+				},
+				Status: migrationv1alpha1.ManagedClusterMigrationStatus{
+					Phase: migrationv1alpha1.PhaseFailed,
+				},
+			},
+			expectedRequeue: false,
+			expectedPhase:   migrationv1alpha1.PhaseFailed,
+		},
 	}
 
 	for _, tt := range tests {
