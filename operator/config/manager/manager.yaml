@@ -3,6 +3,7 @@ kind: Namespace
 metadata:
   labels:
     name: multicluster-global-hub-operator
+    openshift.io/cluster-monitoring: "true"
   name: multicluster-global-hub
 ---
 apiVersion: operators.coreos.com/v1
@@ -40,6 +41,8 @@ spec:
         - multicluster-global-hub-operator
         args:
         - --leader-election
+        - --metrics-bind-address=:8443
+        - --metrics-cert-dir=/tmp/k8s-metrics-server/serving-certs
         image: quay.io/stolostron/multicluster-global-hub-operator:latest
         imagePullPolicy: Always
         name: multicluster-global-hub-operator

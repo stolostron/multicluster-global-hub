@@ -6,7 +6,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/yaml"
 
 	nputils "github.com/stolostron/multicluster-global-hub/operator/pkg/networkpolicy"
@@ -71,6 +73,52 @@ func TestRenderOperatorNetworkPolicy_BuiltInOnly(t *testing.T) {
 	assert.Contains(t, yamlText, "name: multicluster-global-hub-postgresql", "expected in-hub postgres selector")
 	assert.NotContains(t, yamlText, "cnpg.io/cluster", "BYO postgres rules should not render")
 	assert.NotContains(t, yamlText, "namespaceSelector: {}", "BYO kafka rules should not render")
+}
+
+func TestRenderOperatorNetworkPolicy_PrometheusMetricsIngress(t *testing.T) {
+	npRenderer := renderer.NewHoHRenderer(fs)
+	values := nputils.BaselineManifestValues{
+		Namespace:    "multicluster-global-hub",
+		PostgresName: "multicluster-global-hub-postgresql",
+	}
+	objects, err := npRenderer.Render("manifests", "", func(profile string) (interface{}, error) {
+		return values, nil
+	})
+	require.NoError(t, err, "render operator networkpolicy manifests")
+
+	yamlText := renderedOperatorNetworkPolicyYAML(t, objects)
+	np := &networkingv1.NetworkPolicy{}
+	require.NoError(t, yaml.Unmarshal([]byte(yamlText), np), "unmarshal rendered operator networkpolicy")
+
+	var (
+		hasHealthPort  bool
+		hasWebhookPort bool
+		hasMetricsRule bool
+	)
+	for _, rule := range np.Spec.Ingress {
+		for _, port := range rule.Ports {
+			if port.Port == nil {
+				continue
+			}
+			switch *port.Port {
+			case intstr.FromInt32(8081):
+				hasHealthPort = true
+			case intstr.FromInt32(9443):
+				hasWebhookPort = true
+			case intstr.FromInt32(8443):
+				for _, peer := range rule.From {
+					if peer.NamespaceSelector != nil &&
+						peer.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] == "openshift-monitoring" {
+						hasMetricsRule = true
+					}
+				}
+			}
+		}
+	}
+
+	assert.True(t, hasHealthPort, "expected kubelet health probe ingress on port 8081")
+	assert.True(t, hasWebhookPort, "expected webhook ingress on port 9443")
+	assert.True(t, hasMetricsRule, "expected openshift-monitoring Prometheus scrape ingress on port 8443")
 }
 
 func renderedOperatorNetworkPolicyYAML(t *testing.T, objects []*unstructured.Unstructured) string {

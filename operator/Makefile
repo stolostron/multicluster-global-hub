@@ -137,7 +137,7 @@ build: generate fmt vet ## Build multicluster-global-hub-operator binary.
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
-	go run ./cmd/main.go
+	go run ./cmd/main.go --metrics-bind-address=127.0.0.1:8443 --metrics-insecure-loopback
 
 .PHONY: docker-build
 docker-build: test ## Build docker image with the multicluster-global-hub-operator.
