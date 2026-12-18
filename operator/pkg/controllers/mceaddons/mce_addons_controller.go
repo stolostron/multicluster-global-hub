@@ -102,7 +102,7 @@ func (r *MceAddonsController) SetupWithManager(mgr ctrl.Manager) error {
 					requests = append(requests, request)
 				}
 				return requests
-			}), builder.WithPredicates(mghPred)).
+			}), builder.WithPredicates(config.OperatorNamespacePred, mghPred)).
 		Complete(r)
 }
 
