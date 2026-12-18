@@ -14,6 +14,7 @@ import (
 
 	migrationv1alpha1 "github.com/stolostron/multicluster-global-hub/operator/api/migration/v1alpha1"
 	"github.com/stolostron/multicluster-global-hub/pkg/constants"
+	"github.com/stolostron/multicluster-global-hub/pkg/utils"
 )
 
 // handleRollbackRetryRequest checks if a failed migration has the rollback retry annotation
@@ -22,6 +23,10 @@ import (
 func (m *ClusterMigrationController) handleRollbackRetryRequest(ctx context.Context,
 	req ctrl.Request,
 ) (bool, error) {
+	// Only migrations in the global hub namespace can be retried (CVE-2026-133354).
+	if req.Namespace != utils.GetDefaultNamespace() {
+		return false, nil
+	}
 	mcm := &migrationv1alpha1.ManagedClusterMigration{}
 	if err := m.Get(ctx, req.NamespacedName, mcm); err != nil {
 		if errors.IsNotFound(err) {

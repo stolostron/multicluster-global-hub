@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"fmt"
+	"os"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -35,6 +36,8 @@ var _ = Describe("manager", Ordered, func() {
 	var reconciler *manager.ManagerReconciler
 	BeforeAll(func() {
 		namespace = fmt.Sprintf("namespace-%s", rand.String(6))
+		// operand CR lookups are scoped to the operator namespace
+		Expect(os.Setenv("POD_NAMESPACE", namespace)).To(Succeed(), "failed to set POD_NAMESPACE to the test operator namespace")
 		mghName := "test-mgh"
 		reconciler = manager.NewManagerReconciler(runtimeManager, kubeClient, &config.OperatorConfig{
 			EnablePprof: false,

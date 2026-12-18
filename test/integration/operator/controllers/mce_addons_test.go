@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"os"
 	"reflect"
 	"time"
 
@@ -82,6 +83,8 @@ var _ = Describe("mceaddons", Ordered, func() {
 	var mceAddonsReconciler *mceaddons.MceAddonsController
 	BeforeAll(func() {
 		var err error
+		// operand CR lookups are scoped to the operator namespace
+		Expect(os.Setenv("POD_NAMESPACE", mghNameSpace)).To(Succeed(), "failed to set POD_NAMESPACE to the test operator namespace")
 		mceAddonsReconciler = mceaddons.NewMceAddonsController(runtimeManager)
 		err = mceAddonsReconciler.SetupWithManager(runtimeManager)
 		Expect(err).ToNot(HaveOccurred())
