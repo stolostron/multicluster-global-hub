@@ -91,7 +91,7 @@ func StartStandaloneAgentController(ctx context.Context, mgr ctrl.Manager) error
 	err := ctrl.NewControllerManagedBy(mgr).
 		Named("standalone-agent-reconciler").
 		Watches(&v1alpha1.MulticlusterGlobalHubAgent{},
-			&handler.EnqueueRequestForObject{}).
+			&handler.EnqueueRequestForObject{}, builder.WithPredicates(config.MGHPred)).
 		Watches(&appsv1.Deployment{},
 			&handler.EnqueueRequestForObject{}, builder.WithPredicates(deplomentPred)).
 		Watches(&corev1.ConfigMap{},
