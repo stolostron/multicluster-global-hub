@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
 
 	"go.uber.org/zap"
@@ -104,7 +103,7 @@ func TestWarnMisplacedResources(t *testing.T) {
 		},
 	}
 
-	core, logs := observer.New(zapcore.WarnLevel)
+	core, logs := observer.New(zapcore.InfoLevel)
 	originalLog := setupLog
 	setupLog = zap.New(core).Sugar()
 	defer func() { setupLog = originalLog }()
@@ -114,31 +113,40 @@ func TestWarnMisplacedResources(t *testing.T) {
 
 	entries := logs.TakeAll()
 	if len(entries) != 3 {
-		t.Fatalf("expected 3 warnings, got %d: %v", len(entries), entries)
+		t.Fatalf("expected 3 misplaced-resource logs, got %d: %v", len(entries), entries)
 	}
-	var warnings []string
+	// collect the structured kind/name pairs of the misplaced-resource logs
+	reported := map[string]string{}
 	for _, entry := range entries {
-		warnings = append(warnings, entry.Message)
-		if !strings.Contains(entry.Message, expectedNamespace) {
-			t.Errorf("expected warning to name the operator namespace %q, got %q",
-				expectedNamespace, entry.Message)
+		if entry.Message != "misplaced global hub resource, it is ignored by the operator" {
+			t.Errorf("expected the constant misplaced-resource message, got %q", entry.Message)
 		}
-		if !strings.Contains(entry.Message, "tenant-namespace") {
-			t.Errorf("expected warning to name the misplaced object namespace, got %q", entry.Message)
+		fields := entry.ContextMap()
+		if fields["expectedNamespace"] != expectedNamespace {
+			t.Errorf("expected the expectedNamespace field %q, got %v", expectedNamespace, fields)
+		}
+		kind, _ := fields["kind"].(string)
+		name, _ := fields["name"].(string)
+		reported[kind] = name
+		// only out-of-namespace objects may be reported
+		if fields["namespace"] == expectedNamespace {
+			t.Errorf("unexpected log for an object already in the operator namespace: %v", fields)
 		}
 	}
-	joined := strings.Join(warnings, "\n")
-	for _, misplaced := range []string{"rogue-mgh", "rogue-mgha", "rogue-mcm"} {
-		if !strings.Contains(joined, misplaced) {
-			t.Errorf("expected a warning for the misplaced object %q, got:\n%s", misplaced, joined)
+	expectedReports := map[string]string{
+		"MulticlusterGlobalHub":      "rogue-mgh",
+		"MulticlusterGlobalHubAgent": "rogue-mgha",
+		"ManagedClusterMigration":    "rogue-mcm",
+	}
+	for kind, name := range expectedReports {
+		if reported[kind] != name {
+			t.Errorf("expected a misplaced-resource log for %s/%s, got %v", kind, name, reported)
 		}
 	}
-	// the in-place objects must not be warned about
+	// the in-place objects must never be reported
 	for _, name := range []string{"multiclusterglobalhub", "multiclusterglobalhubagent"} {
-		for _, warning := range warnings {
-			if strings.Contains(warning, expectedNamespace+"/"+name) {
-				t.Errorf("unexpected warning for the in-place object %q, got %q", name, warning)
-			}
+		if reported["MulticlusterGlobalHub"] == name || reported["MulticlusterGlobalHubAgent"] == name {
+			t.Errorf("unexpected misplaced-resource log for the in-place object %q", name)
 		}
 	}
 }
@@ -146,7 +154,7 @@ func TestWarnMisplacedResources(t *testing.T) {
 func TestWarnMisplacedResources_ListError(t *testing.T) {
 	scheme := config.GetRuntimeScheme()
 
-	core, logs := observer.New(zapcore.WarnLevel)
+	core, logs := observer.New(zapcore.InfoLevel)
 	originalLog := setupLog
 	setupLog = zap.New(core).Sugar()
 	defer func() { setupLog = originalLog }()
@@ -155,7 +163,8 @@ func TestWarnMisplacedResources_ListError(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).
 		WithInterceptorFuncs(interceptor.Funcs{
 			List: func(ctx context.Context, cl client.WithWatch,
-				list client.ObjectList, opts ...client.ListOption) error {
+				list client.ObjectList, opts ...client.ListOption,
+			) error {
 				return fmt.Errorf("list failed")
 			},
 		}).Build()
@@ -164,11 +173,31 @@ func TestWarnMisplacedResources_ListError(t *testing.T) {
 
 	entries := logs.TakeAll()
 	if len(entries) != 3 {
-		t.Fatalf("expected one warning per kind, got %d: %v", len(entries), entries)
+		t.Fatalf("expected one list-failure log per kind, got %d: %v", len(entries), entries)
+	}
+	expectedKinds := map[string]bool{
+		"MulticlusterGlobalHub":      false,
+		"MulticlusterGlobalHubAgent": false,
+		"ManagedClusterMigration":    false,
 	}
 	for _, entry := range entries {
-		if !strings.Contains(entry.Message, "failed to list") {
-			t.Errorf("expected a list failure warning, got %q", entry.Message)
+		if entry.Message != "failed to list global hub resources" {
+			t.Errorf("expected the constant list-failure message, got %q", entry.Message)
+		}
+		fields := entry.ContextMap()
+		kind, _ := fields["kind"].(string)
+		if _, ok := expectedKinds[kind]; !ok {
+			t.Errorf("unexpected kind in the list-failure log: %v", fields)
+			continue
+		}
+		expectedKinds[kind] = true
+		if fields["error"] == nil {
+			t.Errorf("expected an error field in the list-failure log, got %v", fields)
+		}
+	}
+	for kind, seen := range expectedKinds {
+		if !seen {
+			t.Errorf("expected a list-failure log for kind %s", kind)
 		}
 	}
 }

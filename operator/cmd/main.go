@@ -167,24 +167,42 @@ func warnMisplacedResources(ctx context.Context, r client.Reader, expectedNamesp
 		{kind: "ManagedClusterMigration", list: &migrationv1alpha1.ManagedClusterMigrationList{}},
 	}
 	for _, l := range lists {
-		if err := r.List(ctx, l.list); err != nil {
-			setupLog.Warnf("failed to list %s: %v", l.kind, err)
+		warnMisplacedKind(ctx, r, l.kind, l.list, expectedNamespace)
+	}
+}
+
+// warnMisplacedKind lists one kind with its own bounded context, so a stuck list cannot
+// hold up the startup sequence, and logs every object found outside the operator
+// namespace. Failures are logged and skipped; startup always continues.
+func warnMisplacedKind(ctx context.Context, r client.Reader, kind string,
+	list client.ObjectList, expectedNamespace string,
+) {
+	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	if err := r.List(listCtx, list); err != nil {
+		setupLog.Infow("failed to list global hub resources", "kind", kind, "error", err)
+		return
+	}
+	items, err := meta.ExtractList(list)
+	if err != nil {
+		setupLog.Infow("failed to extract the items of the global hub resources",
+			"kind", kind, "error", err)
+		return
+	}
+	for _, item := range items {
+		object, ok := item.(metav1.Object)
+		if !ok {
 			continue
 		}
-		items, err := meta.ExtractList(l.list)
-		if err != nil {
-			setupLog.Warnf("failed to extract %s items: %v", l.kind, err)
-			continue
-		}
-		for _, item := range items {
-			object, ok := item.(metav1.Object)
-			if !ok {
-				continue
-			}
-			if object.GetNamespace() != expectedNamespace {
-				setupLog.Warnf("misplaced %s %s/%s: it is ignored by the operator, only the namespace %q is reconciled",
-					l.kind, object.GetNamespace(), object.GetName(), expectedNamespace)
-			}
+		if object.GetNamespace() != expectedNamespace {
+			setupLog.Infow(
+				"misplaced global hub resource, it is ignored by the operator",
+				"kind", kind,
+				"namespace", object.GetNamespace(),
+				"name", object.GetName(),
+				"expectedNamespace", expectedNamespace,
+			)
 		}
 	}
 }

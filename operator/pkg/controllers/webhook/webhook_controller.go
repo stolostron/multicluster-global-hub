@@ -111,6 +111,12 @@ func (r *WebhookReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	// create restmapper for deployer to find GVR
 	mapper := restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(dc))
 
+	// Note: the admission guard entry of the rendered MutatingWebhookConfiguration only
+	// exists while an unpaused MulticlusterGlobalHub is active, because this reconciler
+	// renders and applies the configuration. The operator side of that gap is covered by
+	// the namespace-scoped cache in operator/pkg/config/cache_config.go: Global Hub CRs
+	// created before the webhook exists, or in other namespaces, are invisible to the
+	// operator and never acted on.
 	webhookObjects, err := hohRenderer.Render("manifests", "", func(profile string) (interface{}, error) {
 		return WebhookVariables{
 			// use the operator namespace instead of mgh.Namespace, so a wrongly placed
@@ -184,7 +190,11 @@ var webhookPred = predicate.Funcs{
 						old.Webhooks[i].AdmissionReviewVersions) ||
 					!reflect.DeepEqual(new.Webhooks[i].Rules, old.Webhooks[i].Rules) ||
 					!reflect.DeepEqual(new.Webhooks[i].ClientConfig.Service,
-						old.Webhooks[i].ClientConfig.Service) {
+						old.Webhooks[i].ClientConfig.Service) ||
+					!reflect.DeepEqual(new.Webhooks[i].FailurePolicy, old.Webhooks[i].FailurePolicy) ||
+					!reflect.DeepEqual(new.Webhooks[i].MatchPolicy, old.Webhooks[i].MatchPolicy) ||
+					!reflect.DeepEqual(new.Webhooks[i].NamespaceSelector, old.Webhooks[i].NamespaceSelector) ||
+					!reflect.DeepEqual(new.Webhooks[i].ObjectSelector, old.Webhooks[i].ObjectSelector) {
 					return true
 				}
 			}

@@ -147,6 +147,70 @@ func TestWebhookPredUpdate(t *testing.T) {
 			want:   true,
 		},
 		{
+			name: "drift in the second entry failurePolicy - reconcile",
+			old:  mutatingWebhookConfiguration(twoWebhooks(), ownerLabels()),
+			new: mutatingWebhookConfiguration(func() []admissionregistrationv1.MutatingWebhook {
+				webhooks := twoWebhooks()
+				ignorePolicy := admissionregistrationv1.Ignore
+				webhooks[1].FailurePolicy = &ignorePolicy
+				return webhooks
+			}(), ownerLabels()),
+			labels: ownerLabels(),
+			want:   true,
+		},
+		{
+			name: "drift in the first entry failurePolicy - reconcile",
+			old:  mutatingWebhookConfiguration(twoWebhooks(), ownerLabels()),
+			new: mutatingWebhookConfiguration(func() []admissionregistrationv1.MutatingWebhook {
+				webhooks := twoWebhooks()
+				ignorePolicy := admissionregistrationv1.Ignore
+				webhooks[0].FailurePolicy = &ignorePolicy
+				return webhooks
+			}(), ownerLabels()),
+			labels: ownerLabels(),
+			want:   true,
+		},
+		{
+			name: "drift in the second entry matchPolicy - reconcile",
+			old:  mutatingWebhookConfiguration(twoWebhooks(), ownerLabels()),
+			new: mutatingWebhookConfiguration(func() []admissionregistrationv1.MutatingWebhook {
+				webhooks := twoWebhooks()
+				exactMatch := admissionregistrationv1.Exact
+				webhooks[1].MatchPolicy = &exactMatch
+				return webhooks
+			}(), ownerLabels()),
+			labels: ownerLabels(),
+			want:   true,
+		},
+		{
+			name: "drift in the second entry namespaceSelector - reconcile",
+			old:  mutatingWebhookConfiguration(twoWebhooks(), ownerLabels()),
+			new: mutatingWebhookConfiguration(func() []admissionregistrationv1.MutatingWebhook {
+				webhooks := twoWebhooks()
+				// a selector that excludes the tenant namespaces would silently
+				// disable the guard, so drift on it must reconcile
+				webhooks[1].NamespaceSelector = &metav1.LabelSelector{
+					MatchLabels: map[string]string{"tenant": "excluded"},
+				}
+				return webhooks
+			}(), ownerLabels()),
+			labels: ownerLabels(),
+			want:   true,
+		},
+		{
+			name: "drift in the second entry objectSelector - reconcile",
+			old:  mutatingWebhookConfiguration(twoWebhooks(), ownerLabels()),
+			new: mutatingWebhookConfiguration(func() []admissionregistrationv1.MutatingWebhook {
+				webhooks := twoWebhooks()
+				webhooks[1].ObjectSelector = &metav1.LabelSelector{
+					MatchLabels: map[string]string{"tenant": "excluded"},
+				}
+				return webhooks
+			}(), ownerLabels()),
+			labels: ownerLabels(),
+			want:   true,
+		},
+		{
 			name: "drift in the second entry service - reconcile",
 			old:  mutatingWebhookConfiguration(twoWebhooks(), ownerLabels()),
 			new: mutatingWebhookConfiguration(func() []admissionregistrationv1.MutatingWebhook {
