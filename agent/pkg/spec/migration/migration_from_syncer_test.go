@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
 	clusterv1beta1 "open-cluster-management.io/api/cluster/v1beta1"
@@ -1951,6 +1952,171 @@ func TestCollectReferencedResourcesOrder(t *testing.T) {
 		secretNames = append(secretNames, finalResourcesList[i].GetName())
 	}
 	assert.ElementsMatch(t, []string{"bmc-secret", "pull-secret"}, secretNames, "Should have both secrets")
+}
+
+// TestCollectClusterDeploymentSecretsHiveAndAssistedInstaller verifies that
+// ClusterDeployment-referenced secrets work for both Hive-provisioned clusters
+// (provision-suffixed admin kubeconfig/password and platform/provisioning secrets)
+// and assisted-installer/ZTP clusters (deduplicated against migrateResources).
+func TestCollectClusterDeploymentSecretsHiveAndAssistedInstaller(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("Failed to add corev1 to scheme: %v", err)
+	}
+
+	makeSecret := func(ns, name string) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: ns,
+				UID:       types.UID("source-uid-" + name),
+				OwnerReferences: []metav1.OwnerReference{
+					{APIVersion: "hive.openshift.io/v1", Kind: "ClusterProvision", Name: "prov", UID: "prov-uid"},
+				},
+			},
+			Data: map[string][]byte{"key": []byte("val-" + name)},
+		}
+	}
+
+	makeUnstructuredSecret := func(ns, name string) unstructured.Unstructured {
+		u := &unstructured.Unstructured{}
+		u.SetGroupVersionKind(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Secret"})
+		u.SetName(name)
+		u.SetNamespace(ns)
+		return *u
+	}
+
+	t.Run("Hive AWS ClusterDeployment collects provision-suffixed admin and platform secrets", func(t *testing.T) {
+		clusterName := "clc-aws122"
+		cd := createClusterDeployment(clusterName, clusterName, "clc-aws122-pull-secret")
+		_ = unstructured.SetNestedField(cd.Object, "clc-aws122-0-dd7f5-admin-kubeconfig",
+			"spec", "clusterMetadata", "adminKubeconfigSecretRef", "name")
+		_ = unstructured.SetNestedField(cd.Object, "clc-aws122-0-dd7f5-admin-password",
+			"spec", "clusterMetadata", "adminPasswordSecretRef", "name")
+		_ = unstructured.SetNestedField(cd.Object, "clc-aws122-metadata-json",
+			"spec", "clusterMetadata", "metadataJSONSecretRef", "name")
+		_ = unstructured.SetNestedField(cd.Object, "clc-aws122-aws-creds",
+			"spec", "platform", "aws", "credentialsSecretRef", "name")
+		_ = unstructured.SetNestedField(cd.Object, "clc-aws122-install-config",
+			"spec", "provisioning", "installConfigSecretRef", "name")
+		_ = unstructured.SetNestedField(cd.Object, "clc-aws122-ssh-private-key",
+			"spec", "provisioning", "sshPrivateKeySecretRef", "name")
+
+		initObjects := []client.Object{
+			makeSecret(clusterName, "clc-aws122-pull-secret"),
+			makeSecret(clusterName, "clc-aws122-0-dd7f5-admin-kubeconfig"),
+			makeSecret(clusterName, "clc-aws122-0-dd7f5-admin-password"),
+			makeSecret(clusterName, "clc-aws122-metadata-json"),
+			makeSecret(clusterName, "clc-aws122-aws-creds"),
+			makeSecret(clusterName, "clc-aws122-install-config"),
+			makeSecret(clusterName, "clc-aws122-ssh-private-key"),
+		}
+
+		// Simulate migrateResources already having collected clc-aws122-metadata-json by static name.
+		resourcesList := []unstructured.Unstructured{
+			makeUnstructuredSecret(clusterName, "clc-aws122-metadata-json"),
+			cd,
+		}
+
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(initObjects...).Build()
+		syncer := &MigrationSourceSyncer{client: fakeClient}
+
+		referenced, err := syncer.collectReferencedResources(ctx, clusterName, resourcesList)
+		assert.NoError(t, err)
+
+		var names []string
+		for _, res := range referenced {
+			assert.Equal(t, "Secret", res.GetKind())
+			assert.Empty(t, res.GetOwnerReferences(), "ownerReferences must be stripped")
+			assert.Empty(t, res.GetUID(), "UID must be stripped")
+			names = append(names, res.GetName())
+		}
+		assert.ElementsMatch(t, []string{
+			"clc-aws122-pull-secret",
+			"clc-aws122-0-dd7f5-admin-kubeconfig",
+			"clc-aws122-0-dd7f5-admin-password",
+			"clc-aws122-aws-creds",
+			"clc-aws122-install-config",
+			"clc-aws122-ssh-private-key",
+		}, names)
+	})
+
+	t.Run("Assisted-installer/ZTP ClusterDeployment deduplicates secrets already in resourcesList", func(t *testing.T) {
+		clusterName := "sno-1"
+		cd := createClusterDeployment(clusterName, clusterName, "pull-secret")
+		_ = unstructured.SetNestedField(cd.Object, "sno-1-admin-kubeconfig",
+			"spec", "clusterMetadata", "adminKubeconfigSecretRef", "name")
+		_ = unstructured.SetNestedField(cd.Object, "sno-1-admin-password",
+			"spec", "clusterMetadata", "adminPasswordSecretRef", "name")
+		_ = unstructured.SetNestedField(cd.Object, "sno-1-metadata-json",
+			"spec", "clusterMetadata", "metadataJSONSecretRef", "name")
+
+		initObjects := []client.Object{
+			makeSecret(clusterName, "pull-secret"),
+			makeSecret(clusterName, "sno-1-admin-kubeconfig"),
+			makeSecret(clusterName, "sno-1-admin-password"),
+			makeSecret(clusterName, "sno-1-metadata-json"),
+		}
+
+		// Simulate migrateResources already collecting the unsuffixed ZTP/AI admin secrets.
+		resourcesList := []unstructured.Unstructured{
+			makeUnstructuredSecret(clusterName, "sno-1-admin-password"),
+			makeUnstructuredSecret(clusterName, "sno-1-admin-kubeconfig"),
+			makeUnstructuredSecret(clusterName, "sno-1-metadata-json"),
+			cd,
+		}
+
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(initObjects...).Build()
+		syncer := &MigrationSourceSyncer{client: fakeClient}
+
+		referenced, err := syncer.collectReferencedResources(ctx, clusterName, resourcesList)
+		assert.NoError(t, err)
+
+		var names []string
+		for _, res := range referenced {
+			names = append(names, res.GetName())
+		}
+		assert.ElementsMatch(t, []string{"pull-secret"}, names,
+			"already-collected ZTP/AI admin secrets must not be duplicated")
+	})
+
+	t.Run("Other Hive platforms (vSphere) and partial missing secrets are handled cleanly", func(t *testing.T) {
+		clusterName := "vsphere-1"
+		cd := createClusterDeployment(clusterName, clusterName, "vsphere-pull-secret")
+		_ = unstructured.SetNestedField(cd.Object, "vsphere-1-0-abcde-admin-kubeconfig",
+			"spec", "clusterMetadata", "adminKubeconfigSecretRef", "name")
+		_ = unstructured.SetNestedField(cd.Object, "missing-ssh-key",
+			"spec", "provisioning", "sshPrivateKeySecretRef", "name")
+		_ = unstructured.SetNestedField(cd.Object, "vsphere-creds",
+			"spec", "platform", "vsphere", "credentialsSecretRef", "name")
+		_ = unstructured.SetNestedField(cd.Object, "vsphere-certs",
+			"spec", "platform", "vsphere", "certificatesSecretRef", "name")
+
+		initObjects := []client.Object{
+			makeSecret(clusterName, "vsphere-pull-secret"),
+			makeSecret(clusterName, "vsphere-1-0-abcde-admin-kubeconfig"),
+			makeSecret(clusterName, "vsphere-creds"),
+			makeSecret(clusterName, "vsphere-certs"),
+		}
+
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(initObjects...).Build()
+		syncer := &MigrationSourceSyncer{client: fakeClient}
+
+		referenced, err := syncer.collectReferencedResources(ctx, clusterName, []unstructured.Unstructured{cd})
+		assert.NoError(t, err)
+
+		var names []string
+		for _, res := range referenced {
+			names = append(names, res.GetName())
+		}
+		assert.ElementsMatch(t, []string{
+			"vsphere-pull-secret",
+			"vsphere-1-0-abcde-admin-kubeconfig",
+			"vsphere-creds",
+			"vsphere-certs",
+		}, names)
+	})
 }
 
 // TestGetSecret tests the getSecret function
