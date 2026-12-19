@@ -5,36 +5,80 @@ metadata:
   annotations:
     service.beta.openshift.io/inject-cabundle: "true"
 webhooks:
-- admissionReviewVersions:
-  - v1
-  - v1beta1
-  clientConfig:
-    service:
-      name: multicluster-global-hub-webhook
-      namespace: {{.Namespace}}
-      port: 443
-      path: /mutating
-    caBundle: XG4=
-  failurePolicy: Fail
-  name: global-hub.open-cluster-management.io
-  matchPolicy: Equivalent
-  sideEffects: None
-  rules:
-  - apiGroups:
-    - agent.open-cluster-management.io
-    apiVersions:
-    - v1
-    operations:
-    - CREATE
-    - UPDATE
-    resources:
-    - klusterletaddonconfigs
-  - apiGroups:
-    - cluster.open-cluster-management.io
-    apiVersions:
-    - v1
-    operations:
-    - CREATE
-    - UPDATE
-    resources:
-    - managedclusters
+  - admissionReviewVersions:
+      - v1
+      - v1beta1
+    clientConfig:
+      service:
+        name: multicluster-global-hub-webhook
+        namespace: {{.Namespace}}
+        port: 443
+        path: /mutating
+      caBundle: XG4=
+    failurePolicy: Fail
+    name: global-hub.open-cluster-management.io
+    matchPolicy: Equivalent
+    sideEffects: None
+    rules:
+      - apiGroups:
+          - agent.open-cluster-management.io
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - klusterletaddonconfigs
+      - apiGroups:
+          - cluster.open-cluster-management.io
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - managedclusters
+  # Deny creating the global hub custom resources outside the operator
+  # namespace (CVE-2026-133354). CREATE only, so existing objects can still be
+  # updated and deleted. The namespaceSelector excludes the operator namespace:
+  # supported requests never reach the webhook or depend on its availability.
+  - admissionReviewVersions:
+      - v1
+      - v1beta1
+    clientConfig:
+      service:
+        name: multicluster-global-hub-webhook
+        namespace: {{.Namespace}}
+        port: 443
+        path: /mutating
+      caBundle: XG4=
+    failurePolicy: Fail
+    name: namespace-guard.global-hub.open-cluster-management.io
+    matchPolicy: Equivalent
+    sideEffects: None
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - {{.Namespace}}
+    rules:
+      - apiGroups:
+          - operator.open-cluster-management.io
+        apiVersions:
+          - "*"
+        operations:
+          - CREATE
+        resources:
+          - multiclusterglobalhubs
+          - multiclusterglobalhubagents
+        scope: Namespaced
+      - apiGroups:
+          - global-hub.open-cluster-management.io
+        apiVersions:
+          - "*"
+        operations:
+          - CREATE
+        resources:
+          - managedclustermigrations
+        scope: Namespaced

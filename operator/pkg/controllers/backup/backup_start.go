@@ -95,7 +95,7 @@ func StartController(initOption config.ControllerOption) (config.ControllerInter
 func (r *BackupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&globalhubv1alpha4.MulticlusterGlobalHub{},
-			builder.WithPredicates(mghPred)).
+			builder.WithPredicates(config.OperatorNamespacePred, mghPred)).
 		Watches(&corev1.Secret{},
 			objEventHandler,
 			builder.WithPredicates(secretPred)).
