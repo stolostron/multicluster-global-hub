@@ -9,6 +9,7 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/restmapper"
@@ -132,7 +133,7 @@ type WebhookVariables struct {
 func (r *WebhookReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).Named("webhook-controller").
 		For(&v1alpha4.MulticlusterGlobalHub{},
-			builder.WithPredicates(mghPred)).
+			builder.WithPredicates(config.OperatorNamespacePred, mghPred)).
 		Watches(&addonv1alpha1.AddOnDeploymentConfig{},
 			&handler.EnqueueRequestForObject{}, builder.WithPredicates(config.GeneralPredicate)).
 		Watches(&clusterv1beta2.ManagedClusterSetBinding{},
@@ -171,15 +172,7 @@ var webhookPred = predicate.Funcs{
 			constants.GHOperatorOwnerLabelVal {
 			new := e.ObjectNew.(*admissionregistrationv1.MutatingWebhookConfiguration)
 			old := e.ObjectOld.(*admissionregistrationv1.MutatingWebhookConfiguration)
-			if len(new.Webhooks) != len(old.Webhooks) ||
-				new.Webhooks[0].Name != old.Webhooks[0].Name ||
-				!reflect.DeepEqual(new.Webhooks[0].AdmissionReviewVersions,
-					old.Webhooks[0].AdmissionReviewVersions) ||
-				!reflect.DeepEqual(new.Webhooks[0].Rules, old.Webhooks[0].Rules) ||
-				!reflect.DeepEqual(new.Webhooks[0].ClientConfig.Service, old.Webhooks[0].ClientConfig.Service) {
-				return true
-			}
-			return false
+			return webhooksDrifted(old.Webhooks, new.Webhooks)
 		}
 		return false
 	},
@@ -187,6 +180,51 @@ var webhookPred = predicate.Funcs{
 		return e.Object.GetLabels()[constants.GlobalHubOwnerLabelKey] ==
 			constants.GHOperatorOwnerLabelVal
 	},
+}
+
+// webhooksDrifted reports whether any webhook entry changed in a field the operator owns.
+// Every entry is compared, not only the first one: the namespace guard entry carries the
+// namespaceSelector and failurePolicy that keep it scoped and fail-closed, so a change to
+// either must be reconciled back. The caBundle is excluded because service-ca injects it.
+func webhooksDrifted(oldHooks, newHooks []admissionregistrationv1.MutatingWebhook) bool {
+	if len(oldHooks) != len(newHooks) {
+		return true
+	}
+	for i := range newHooks {
+		if !reflect.DeepEqual(ownedFields(oldHooks[i]), ownedFields(newHooks[i])) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownedWebhookFields holds the webhook fields the operator renders and keeps in sync.
+// Fields the API server defaults (such as timeoutSeconds) and the injected caBundle are
+// left out, so they never count as drift.
+type ownedWebhookFields struct {
+	Name                    string
+	AdmissionReviewVersions []string
+	Rules                   []admissionregistrationv1.RuleWithOperations
+	Service                 *admissionregistrationv1.ServiceReference
+	FailurePolicy           *admissionregistrationv1.FailurePolicyType
+	MatchPolicy             *admissionregistrationv1.MatchPolicyType
+	SideEffects             *admissionregistrationv1.SideEffectClass
+	NamespaceSelector       *metav1.LabelSelector
+	ObjectSelector          *metav1.LabelSelector
+}
+
+func ownedFields(w admissionregistrationv1.MutatingWebhook) ownedWebhookFields {
+	return ownedWebhookFields{
+		Name:                    w.Name,
+		AdmissionReviewVersions: w.AdmissionReviewVersions,
+		Rules:                   w.Rules,
+		Service:                 w.ClientConfig.Service,
+		FailurePolicy:           w.FailurePolicy,
+		MatchPolicy:             w.MatchPolicy,
+		SideEffects:             w.SideEffects,
+		NamespaceSelector:       w.NamespaceSelector,
+		ObjectSelector:          w.ObjectSelector,
+	}
 }
 
 func (r *WebhookReconciler) pruneWebhookResources(ctx context.Context, namespaces string) error {
