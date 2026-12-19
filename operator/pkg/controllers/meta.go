@@ -247,7 +247,7 @@ func (r *MetaController) SetupWithManager(mgr ctrl.Manager) error {
 		For(&v1alpha4.MulticlusterGlobalHub{},
 			builder.WithPredicates(config.MGHPred)).
 		Watches(&v1alpha1.MulticlusterGlobalHubAgent{},
-			&handler.EnqueueRequestForObject{}).
+			&handler.EnqueueRequestForObject{}, builder.WithPredicates(config.MGHPred)).
 		Complete(r)
 }
 

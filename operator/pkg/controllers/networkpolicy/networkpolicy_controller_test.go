@@ -614,6 +614,8 @@ func TestReconcileVolsyncGate(t *testing.T) {
 	ctx := context.Background()
 	scheme := volsyncTestScheme(t)
 	require.NoError(t, corev1.AddToScheme(scheme))
+	// the singleton lookup is scoped to the operator's own namespace
+	t.Setenv("POD_NAMESPACE", "gh")
 	mgh := &v1alpha4.MulticlusterGlobalHub{
 		ObjectMeta: metav1.ObjectMeta{Name: "hub", Namespace: "gh"},
 	}

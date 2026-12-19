@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"fmt"
+	"os"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -29,6 +30,8 @@ var _ = Describe("networkpolicy", Ordered, func() {
 
 	BeforeAll(func() {
 		namespace = fmt.Sprintf("namespace-%s", rand.String(6))
+		// operand CR lookups are scoped to the operator namespace
+		Expect(os.Setenv("POD_NAMESPACE", namespace)).To(Succeed(), "failed to set POD_NAMESPACE to the test operator namespace")
 		mghName := "test-mgh"
 
 		// Create namespace
@@ -184,6 +187,16 @@ var _ = Describe("networkpolicy", Ordered, func() {
 		}
 		err := runtimeClient.Update(ctx, mgh)
 		Expect(err).To(Succeed())
+
+		// runtimeClient writes straight to the API server while the reconciler reads
+		// through the manager's cache, so wait for the cache to observe the pause.
+		Eventually(func() bool {
+			cached := &v1alpha4.MulticlusterGlobalHub{}
+			if err := runtimeManager.GetClient().Get(ctx, client.ObjectKeyFromObject(mgh), cached); err != nil {
+				return false
+			}
+			return config.IsPaused(cached)
+		}, 10*time.Second, 100*time.Millisecond).Should(BeTrue(), "timed out waiting for the manager cache to observe the pause annotation")
 
 		// Delete a NetworkPolicy
 		np := &networkingv1.NetworkPolicy{
