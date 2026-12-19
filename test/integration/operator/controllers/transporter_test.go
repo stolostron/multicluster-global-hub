@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"time"
 
 	kafkav1beta2 "github.com/RedHatInsights/strimzi-client-go/apis/kafka.strimzi.io/v1beta2"
@@ -41,6 +42,8 @@ var _ = Describe("transporter", Ordered, func() {
 	mghName := "test-mgh"
 	BeforeAll(func() {
 		namespace = fmt.Sprintf("namespace-%s", rand.String(6))
+		// operand CR lookups are scoped to the operator namespace
+		Expect(os.Setenv("POD_NAMESPACE", namespace)).To(Succeed(), "failed to set POD_NAMESPACE to the test operator namespace")
 		config.SetMGHNamespacedName(types.NamespacedName{Namespace: namespace, Name: mghName})
 		// mgh
 		Expect(runtimeClient.Create(ctx, &corev1.Namespace{
