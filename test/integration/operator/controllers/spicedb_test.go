@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"fmt"
+	"os"
 	"time"
 
 	spicedbv1alpha1 "github.com/authzed/spicedb-operator/pkg/apis/authzed/v1alpha1"
@@ -27,6 +28,8 @@ var _ = Describe("spicedb", Ordered, func() {
 	var namespace string
 	BeforeAll(func() {
 		namespace = fmt.Sprintf("namespace-%s", rand.String(6))
+		// operand CR lookups are scoped to the operator namespace
+		Expect(os.Setenv("POD_NAMESPACE", namespace)).To(Succeed(), "failed to set POD_NAMESPACE to the test operator namespace")
 		mghName := "test-mgh"
 
 		// mgh
