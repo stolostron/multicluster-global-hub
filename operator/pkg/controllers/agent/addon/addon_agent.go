@@ -159,6 +159,9 @@ func (a *GlobalHubAddonAgent) GetValues(cluster *clusterv1.ManagedCluster,
 	manifestsConfig.EventSendMode = config.GetEventSendMode(mgh)
 	manifestsConfig.Tolerations = mgh.Spec.Tolerations
 	manifestsConfig.NodeSelector = mgh.Spec.NodeSelector
+	manifestsConfig.ValidatingAdmissionPolicySupported = utils.ValidatingAdmissionPolicySupportedForVersion(
+		cluster.Status.Version.Kubernetes,
+	)
 
 	// Set HubRole based on ManagedCluster label
 	hubRole := ""

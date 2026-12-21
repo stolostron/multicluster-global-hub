@@ -87,6 +87,9 @@ var _ = Describe("MigrationFromSyncer", Ordered, func() {
 			Status:     mchv1.MultiClusterHubStatus{CurrentVersion: "2.14.0"},
 		}
 		Expect(runtimeClient.Create(testCtx, multiclusterHub)).Should(Succeed())
+		// status is a subresource, so Create drops it; persist the version the agent reads.
+		multiclusterHub.Status = mchv1.MultiClusterHubStatus{CurrentVersion: "2.14.0"}
+		Expect(runtimeClient.Status().Update(testCtx, multiclusterHub)).Should(Succeed())
 
 		addonNamespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testClusterName}}
 		Expect(runtimeClient.Create(testCtx, addonNamespace)).Should(Succeed())
@@ -227,6 +230,15 @@ var _ = Describe("MigrationFromSyncer", Ordered, func() {
 		})
 
 		It("should registering: set HubAcceptsClient to false for clusters", func() {
+			By("Recording the legacy mode normally written by initialization")
+			mc := &clusterv1.ManagedCluster{}
+			Expect(runtimeClient.Get(testCtx, types.NamespacedName{Name: testClusterName}, mc)).To(Succeed())
+			if mc.Annotations == nil {
+				mc.Annotations = map[string]string{}
+			}
+			mc.Annotations["global-hub.open-cluster-management.io/source-migration-mode"] = "legacy:" + testMigrationID
+			Expect(runtimeClient.Update(testCtx, mc)).To(Succeed())
+
 			By("Creating migration event for registering stage")
 			event := createMigrationFromEvent(testMigrationID, migrationv1alpha1.PhaseRegistering, testFromHub, testToHub, []string{testClusterName})
 			event.DataEncoded, _ = json.Marshal(&migration.MigrationSourceBundle{

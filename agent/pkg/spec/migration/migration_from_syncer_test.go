@@ -150,7 +150,8 @@ func TestMigrationSourceHubSyncer(t *testing.T) {
 			initObjects: []client.Object{
 				&clusterv1.ManagedCluster{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "cluster1",
+						Name:        "cluster1",
+						Annotations: map[string]string{sourceMigrationMode: modeRecord(currentSyncerMigrationId, false)},
 					},
 					Spec: clusterv1.ManagedClusterSpec{
 						HubAcceptsClient:     true,
@@ -304,7 +305,8 @@ func TestMigrationSourceHubSyncer(t *testing.T) {
 			initObjects: []client.Object{
 				&clusterv1.ManagedCluster{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "cluster1",
+						Name:        "cluster1",
+						Annotations: map[string]string{sourceMigrationMode: modeRecord(currentSyncerMigrationId, false)},
 					},
 					Spec: clusterv1.ManagedClusterSpec{
 						HubAcceptsClient:     false, // Already false
