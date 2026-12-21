@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -251,6 +252,8 @@ func (s *LocalAgentController) pruneAgentResources(ctx context.Context, namespac
 			&corev1.ServiceAccount{},
 			&rbacv1.ClusterRole{},
 			&rbacv1.ClusterRoleBinding{},
+			&admissionregistrationv1.ValidatingAdmissionPolicy{},
+			&admissionregistrationv1.ValidatingAdmissionPolicyBinding{},
 			&corev1.ConfigMap{},
 			&corev1.Secret{},
 		})

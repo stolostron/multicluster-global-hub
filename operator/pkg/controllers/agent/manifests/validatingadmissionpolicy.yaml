@@ -1,0 +1,41 @@
+{{- if .ValidatingAdmissionPolicySupported }}
+# The agent ClusterRole grants update on manifestworks cluster-wide because the works a
+# migration changes depend on the clusters selected at runtime. This policy narrows that
+# grant: the agent ServiceAccount may only update <cluster>-klusterlet works.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: multicluster-global-hub-agent-klusterlet-work-only
+  labels:
+    component: multicluster-global-hub-agent
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - work.open-cluster-management.io
+      apiVersions:
+      - "*"
+      operations:
+      - UPDATE
+      resources:
+      - manifestworks
+  matchConditions:
+  - name: global-hub-agent
+    expression: 'request.userInfo.username == "system:serviceaccount:{{.Namespace}}:multicluster-global-hub-agent"'
+  validations:
+  - expression: 'object.metadata.name == object.metadata.namespace + "-klusterlet"'
+    message: The Global Hub agent may only update <cluster>-klusterlet ManifestWorks.
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: multicluster-global-hub-agent-klusterlet-work-only
+  labels:
+    component: multicluster-global-hub-agent
+spec:
+  policyName: multicluster-global-hub-agent-klusterlet-work-only
+  validationActions:
+  - Deny
+{{- end }}

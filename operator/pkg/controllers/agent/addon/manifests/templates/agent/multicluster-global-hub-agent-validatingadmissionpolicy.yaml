@@ -1,0 +1,72 @@
+{{- if .ValidatingAdmissionPolicySupported }}
+# The work agent applies this addon. Its execution role covers webhook configurations but
+# not admission policies, so grant it the policy objects below through the
+# aggregate-to-work label. get/update/delete are limited to this policy's names.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: multicluster-global-hub:agent-admission-policy-apply
+  labels:
+    addon.open-cluster-management.io/hosted-manifest-location: none
+    open-cluster-management.io/aggregate-to-work: "true"
+rules:
+- apiGroups:
+  - admissionregistration.k8s.io
+  resources:
+  - validatingadmissionpolicies
+  - validatingadmissionpolicybindings
+  verbs:
+  - create
+- apiGroups:
+  - admissionregistration.k8s.io
+  resources:
+  - validatingadmissionpolicies
+  - validatingadmissionpolicybindings
+  resourceNames:
+  - multicluster-global-hub-agent-klusterlet-work-only
+  verbs:
+  - get
+  - update
+  - patch
+  - delete
+---
+# The agent ClusterRole grants update on manifestworks cluster-wide because the works a
+# migration changes depend on the clusters selected at runtime. This policy narrows that
+# grant: the agent ServiceAccount may only update <cluster>-klusterlet works.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: multicluster-global-hub-agent-klusterlet-work-only
+  labels:
+    addon.open-cluster-management.io/hosted-manifest-location: none
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - work.open-cluster-management.io
+      apiVersions:
+      - "*"
+      operations:
+      - UPDATE
+      resources:
+      - manifestworks
+  matchConditions:
+  - name: global-hub-agent
+    expression: 'request.userInfo.username == "system:serviceaccount:{{ .AddonInstallNamespace }}:multicluster-global-hub-agent"'
+  validations:
+  - expression: 'object.metadata.name == object.metadata.namespace + "-klusterlet"'
+    message: The Global Hub agent may only update <cluster>-klusterlet ManifestWorks.
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: multicluster-global-hub-agent-klusterlet-work-only
+  labels:
+    addon.open-cluster-management.io/hosted-manifest-location: none
+spec:
+  policyName: multicluster-global-hub-agent-klusterlet-work-only
+  validationActions:
+  - Deny
+{{- end }}
