@@ -71,7 +71,7 @@ var HostedAddonList = sets.NewString(
 var GlobalHubHostedAddonPlacementStrategy = v1alpha1.PlacementStrategy{
 	PlacementRef: v1alpha1.PlacementRef{
 		Namespace: utils.GetDefaultNamespace(),
-		Name:      "non-default-cluster",
+		Name:      constants.GHHostedAddonPlacementName,
 	},
 	Configs: []v1alpha1.AddOnConfig{
 		{

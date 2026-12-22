@@ -7,6 +7,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -16,14 +17,17 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/retry"
+	addonv1beta1 "open-cluster-management.io/api/addon/v1beta1"
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"github.com/stolostron/multicluster-global-hub/pkg/bundle/generic"
 	"github.com/stolostron/multicluster-global-hub/pkg/constants"
 	"github.com/stolostron/multicluster-global-hub/pkg/utils"
 )
+
+// hubHAReplicaSourceAnnotation is written by the standby, never copied from an incoming object.
+const hubHAReplicaSourceAnnotation = "global-hub.open-cluster-management.io/hub-ha-replica-source"
 
 // HubHAStandbySyncer receives ACM resources from active hub and applies them to standby hub
 type HubHAStandbySyncer struct {
@@ -31,14 +35,19 @@ type HubHAStandbySyncer struct {
 	resourceFilter *utils.HubHAResourceFilter
 
 	mu sync.Mutex
-	// pendingResyncSessions accumulates live object metadata per GVK until cleanup after
-	// Complete succeeds. Partial ResyncMetadata frames must not trigger stale cleanup.
-	pendingResyncSessions map[string]*resyncInventorySession
+	// pendingResyncSessions accumulates live object metadata per source and GVK until cleanup
+	// after Complete succeeds. Partial ResyncMetadata frames must not trigger stale cleanup.
+	pendingResyncSessions map[resyncInventoryKey]*resyncInventorySession
 
 	suppressedCleanupDone atomic.Bool
 }
 
-// resyncInventorySession tracks one per-GVK inventory across size-split frames.
+type resyncInventoryKey struct {
+	sourceHub string
+	gvk       schema.GroupVersionKind
+}
+
+// resyncInventorySession tracks one inventory across size-split frames.
 type resyncInventorySession struct {
 	items     map[string]generic.ObjectMetadata
 	beginSeen bool
@@ -48,7 +57,7 @@ func NewHubHAStandbySyncer(c client.Client) *HubHAStandbySyncer {
 	return &HubHAStandbySyncer{
 		client:                c,
 		resourceFilter:        utils.NewHubHAResourceFilter(),
-		pendingResyncSessions: make(map[string]*resyncInventorySession),
+		pendingResyncSessions: make(map[resyncInventoryKey]*resyncInventorySession),
 	}
 }
 
@@ -191,17 +200,19 @@ func (s *HubHAStandbySyncer) createResource(ctx context.Context, obj *unstructur
 	}
 
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		_, err := controllerutil.CreateOrUpdate(ctx, s.client, obj, func() error {
-			// Resource will be created or updated as needed
-			return nil
-		})
-		return err
+		existing := &unstructured.Unstructured{}
+		existing.SetGroupVersionKind(gvk)
+		if err := s.client.Get(ctx, client.ObjectKeyFromObject(obj), existing); !errors.IsNotFound(err) {
+			return err // A Create event is a no-op if the object already exists.
+		}
+		setReplicaSource(obj, sourceHub)
+		return s.client.Create(ctx, obj)
 	})
 	if err != nil {
-		return fmt.Errorf("failed to create/update resource: %w", err)
+		return fmt.Errorf("failed to create resource: %w", err)
 	}
 
-	log.Debugf("successfully created/updated resource %s/%s from active hub %s",
+	log.Debugf("successfully handled create for resource %s/%s from active hub %s",
 		obj.GetNamespace(), obj.GetName(), sourceHub)
 	return nil
 }
@@ -254,16 +265,31 @@ func (s *HubHAStandbySyncer) updateResource(ctx context.Context, obj *unstructur
 		existing.SetGroupVersionKind(obj.GroupVersionKind())
 
 		if err := s.client.Get(ctx, client.ObjectKeyFromObject(obj), existing); err != nil {
-			// Resource doesn't exist, create it
+			if !errors.IsNotFound(err) {
+				return err
+			}
+			setReplicaSource(obj, sourceHub)
 			return s.client.Create(ctx, obj)
 		}
 
-		// Preserve standby identity and controller-owned finalizers.
-		obj.SetResourceVersion(existing.GetResourceVersion())
-		obj.SetUID(existing.GetUID())
-		obj.SetFinalizers(existing.GetFinalizers())
+		desired := obj
+		if gvk.Group == groupAddonOCM && gvk.Kind == "ClusterManagementAddOn" {
+			// Recompute the merge from the incoming object and latest standby copy on conflict.
+			desired = obj.DeepCopy()
+			if err := preserveHostedAddonPlacement(desired, existing); err != nil {
+				return err
+			}
+		}
 
-		return s.client.Update(ctx, obj)
+		// Preserve ownership recorded on the standby. Updating a pre-existing object
+		// does not adopt it for cleanup, even if the incoming object has an annotation.
+		setReplicaSource(desired, existing.GetAnnotations()[hubHAReplicaSourceAnnotation])
+		// Preserve standby identity and controller-owned finalizers.
+		desired.SetResourceVersion(existing.GetResourceVersion())
+		desired.SetUID(existing.GetUID())
+		desired.SetFinalizers(existing.GetFinalizers())
+
+		return s.client.Update(ctx, desired)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to update resource: %w", err)
@@ -272,7 +298,70 @@ func (s *HubHAStandbySyncer) updateResource(ctx context.Context, obj *unstructur
 	return nil
 }
 
-func (s *HubHAStandbySyncer) deleteResource(ctx context.Context, meta *generic.ObjectMetadata, sourceHub string) error {
+func setReplicaSource(obj *unstructured.Unstructured, sourceHub string) {
+	annotations := obj.GetAnnotations()
+	if sourceHub == "" {
+		if _, marked := annotations[hubHAReplicaSourceAnnotation]; !marked {
+			return
+		}
+		delete(annotations, hubHAReplicaSourceAnnotation)
+	} else {
+		if annotations == nil {
+			annotations = make(map[string]string, 1)
+		}
+		annotations[hubHAReplicaSourceAnnotation] = sourceHub
+	}
+	obj.SetAnnotations(annotations)
+}
+
+// preserveHostedAddonPlacement keeps the standby's hosted workload namespace configuration
+// in the same update that applies the active hub's ClusterManagementAddOn.
+func preserveHostedAddonPlacement(desired, existing *unstructured.Unstructured) error {
+	strategyPath := []string{"spec", "installStrategy"}
+	placementPath := []string{"spec", "installStrategy", "placements"}
+	strategyType, _, err := unstructured.NestedString(existing.Object, "spec", "installStrategy", "type")
+	if err != nil || strategyType != addonv1beta1.AddonInstallStrategyPlacements {
+		return err
+	}
+
+	namespace := utils.GetDefaultNamespace()
+	isHostedPlacement := func(item interface{}) bool {
+		placement, ok := item.(map[string]interface{})
+		return ok && placement["namespace"] == namespace && placement["name"] == constants.GHHostedAddonPlacementName
+	}
+	local, _, err := unstructured.NestedSlice(existing.Object, placementPath...)
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(local, isHostedPlacement)
+	if i < 0 {
+		return nil
+	}
+
+	strategy, _, err := unstructured.NestedMap(desired.Object, strategyPath...)
+	if err != nil {
+		return err
+	}
+	var placements []interface{}
+	// An incoming Manual strategy has no active placements; do not activate its dormant entries.
+	if strategy["type"] == addonv1beta1.AddonInstallStrategyPlacements && strategy["placements"] != nil {
+		placements, _, err = unstructured.NestedSlice(strategy, "placements")
+		if err != nil {
+			return err
+		}
+	}
+	if strategy == nil {
+		strategy = map[string]interface{}{}
+	}
+	// OCM selects the last matching placement, so the standby's placement must come last.
+	strategy["type"] = addonv1beta1.AddonInstallStrategyPlacements
+	strategy["placements"] = append(slices.DeleteFunc(placements, isHostedPlacement), local[i])
+	return unstructured.SetNestedMap(desired.Object, strategy, strategyPath...)
+}
+
+func (s *HubHAStandbySyncer) deleteResource(ctx context.Context, meta *generic.ObjectMetadata, sourceHub string,
+	opts ...client.DeleteOption,
+) error {
 	log.Infof("deleting Hub HA resource from active hub %s: %s/%s (%s)",
 		sourceHub, meta.Namespace, meta.Name, meta.Kind)
 
@@ -294,7 +383,7 @@ func (s *HubHAStandbySyncer) deleteResource(ctx context.Context, meta *generic.O
 
 	// Delete the resource
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		return s.client.Delete(ctx, obj)
+		return s.client.Delete(ctx, obj, opts...)
 	})
 	if err != nil {
 		if errors.IsNotFound(err) {
@@ -336,13 +425,13 @@ func (s *HubHAStandbySyncer) handleResyncMetadata(
 		log.Warnw("no valid GVK found in resync metadata", "sourceHub", sourceHub)
 		return nil
 	}
-	gvkKey := gvk.String()
+	key := resyncInventoryKey{sourceHub: sourceHub, gvk: gvk}
 
 	s.mu.Lock()
 	if s.pendingResyncSessions == nil {
-		s.pendingResyncSessions = make(map[string]*resyncInventorySession)
+		s.pendingResyncSessions = make(map[resyncInventoryKey]*resyncInventorySession)
 	}
-	session, sessionExists := s.pendingResyncSessions[gvkKey]
+	session, sessionExists := s.pendingResyncSessions[key]
 
 	// Markerless frame: append to an in-flight session, otherwise legacy single-shot cleanup.
 	if !hasBegin && !hasComplete {
@@ -360,7 +449,7 @@ func (s *HubHAStandbySyncer) handleResyncMetadata(
 			items:     make(map[string]generic.ObjectMetadata),
 			beginSeen: true,
 		}
-		s.pendingResyncSessions[gvkKey] = session
+		s.pendingResyncSessions[key] = session
 		sessionExists = true
 	}
 
@@ -405,7 +494,9 @@ func (s *HubHAStandbySyncer) handleResyncMetadata(
 	}
 
 	s.mu.Lock()
-	delete(s.pendingResyncSessions, gvkKey)
+	if s.pendingResyncSessions[key] == session {
+		delete(s.pendingResyncSessions, key)
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -421,8 +512,9 @@ func (s *HubHAStandbySyncer) appendInventoryEntries(
 	}
 }
 
-// cleanupStaleResources deletes local resources of the metadata GVK that are not listed
-// in the active hub's ResyncMetadata set (i.e., stale copies removed from active).
+// cleanupStaleResources deletes replicas of the source hub that are not in its inventory.
+// Unmarked objects, including copies from older versions, cannot be distinguished from
+// standby-local resources and must not be deleted by inventory cleanup.
 func (s *HubHAStandbySyncer) cleanupStaleResources(
 	ctx context.Context, metadata []generic.ObjectMetadata, sourceHub string,
 ) error {
@@ -460,6 +552,9 @@ func (s *HubHAStandbySyncer) cleanupStaleResources(
 	var deleteErrs []error
 	for i := range list.Items {
 		obj := &list.Items[i]
+		if obj.GetAnnotations()[hubHAReplicaSourceAnnotation] != sourceHub {
+			continue
+		}
 		if s.resourceFilter != nil && !s.resourceFilter.ShouldSyncResource(obj, gvk) {
 			continue
 		}
@@ -469,6 +564,13 @@ func (s *HubHAStandbySyncer) cleanupStaleResources(
 		if isTopologyManagedCluster(gvk, obj) {
 			log.Debugf("skipping Hub HA stale cleanup for global-hub topology ManagedCluster %s",
 				obj.GetName())
+			continue
+		}
+		// The operator-owned global binding is local to the standby and required by
+		// the hosted add-on placement. The active inventory may not include it.
+		if gvk.Group == groupClusterOCM && gvk.Kind == "ManagedClusterSetBinding" &&
+			obj.GetName() == "global" &&
+			obj.GetLabels()[constants.GlobalHubOwnerLabelKey] == constants.GHOperatorOwnerLabelVal {
 			continue
 		}
 		key := generic.ObjectMetadata{
@@ -488,7 +590,9 @@ func (s *HubHAStandbySyncer) cleanupStaleResources(
 			Version:   gvk.Version,
 			Kind:      gvk.Kind,
 		}
-		if err := s.deleteResource(ctx, &objMeta, sourceHub); err != nil {
+		// Delete only the version whose ownership we checked, not a changed or recreated object.
+		uid, rv := obj.GetUID(), obj.GetResourceVersion()
+		if err := s.deleteResource(ctx, &objMeta, sourceHub, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil {
 			log.Errorw("failed to delete stale resource",
 				"namespace", obj.GetNamespace(), "name", obj.GetName(),
 				"kind", gvk.Kind, "error", err)
