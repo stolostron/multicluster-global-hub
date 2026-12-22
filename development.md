@@ -63,7 +63,14 @@ Currently we do not produce events.
 
 ### Metrics
 
-Currently we do not publish any metrics.
+The operator serves the controller-runtime metrics over HTTPS on `:8443/metrics`. Callers need a bearer token that is allowed to `get` the non-resource URL `/metrics`.
+
+On OpenShift, the platform Prometheus scrapes the endpoint (skipped if the `ServiceMonitor` CRD is missing when the operator starts):
+
+- The operator creates a `ServiceMonitor` for its metrics Service and labels its namespace with `openshift.io/cluster-monitoring=true`. It repairs both when they are changed or removed. The Service owns the `ServiceMonitor`, so uninstalling the operator removes it.
+- The operator doesn't grant Prometheus any permissions. It relies on the platform's own RBAC to discover the Service, its endpoints and pods, and to `get` `/metrics`.
+
+When the operator runs locally (`make -C operator run`), there is no mounted serving certificate and the endpoint uses a self-signed one.
 
 ### Health/ready checks
 

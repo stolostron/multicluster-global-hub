@@ -380,26 +380,7 @@ func (r *ManagerReconciler) pruneResources(ctx context.Context, namespace string
 }
 
 func (r *ManagerReconciler) setUpMetrics(ctx context.Context, mgh *v1alpha4.MulticlusterGlobalHub) (ctrl.Result, error) {
-	// add label openshift.io/cluster-monitoring: "true" to the ns, so that the prometheus can detect the ServiceMonitor.
-	namespace := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: mgh.Namespace,
-		},
-	}
-	if err := r.GetClient().Get(ctx, client.ObjectKeyFromObject(namespace), namespace); err != nil {
-		return ctrl.Result{}, err
-	}
-	labels := namespace.GetLabels()
-	if labels == nil {
-		labels = make(map[string]string)
-	}
-
-	val, ok := labels[operatorconstants.ClusterMonitoringLabelKey]
-	if !ok || val != operatorconstants.ClusterMonitoringLabelVal {
-		labels[operatorconstants.ClusterMonitoringLabelKey] = operatorconstants.ClusterMonitoringLabelVal
-	}
-	namespace.SetLabels(labels)
-	if err := r.GetClient().Update(ctx, namespace); err != nil {
+	if err := utils.EnsureClusterMonitoringLabel(ctx, r.GetClient(), mgh.Namespace); err != nil {
 		return ctrl.Result{}, err
 	}
 

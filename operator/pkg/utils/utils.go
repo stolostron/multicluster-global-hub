@@ -446,6 +446,25 @@ func ManipulateGlobalHubObjects(objects []*unstructured.Unstructured,
 	return nil
 }
 
+// EnsureClusterMonitoringLabel adds label openshift.io/cluster-monitoring: "true" to the namespace, so that the
+// prometheus can detect the ServiceMonitor.
+func EnsureClusterMonitoringLabel(ctx context.Context, c client.Client, name string) error {
+	namespace := &corev1.Namespace{}
+	if err := c.Get(ctx, types.NamespacedName{Name: name}, namespace); err != nil {
+		return err
+	}
+	labels := namespace.GetLabels()
+	if labels[operatorconstants.ClusterMonitoringLabelKey] == operatorconstants.ClusterMonitoringLabelVal {
+		return nil
+	}
+	if labels == nil {
+		labels = make(map[string]string)
+	}
+	labels[operatorconstants.ClusterMonitoringLabelKey] = operatorconstants.ClusterMonitoringLabelVal
+	namespace.SetLabels(labels)
+	return c.Update(ctx, namespace)
+}
+
 func PruneMetricsResources(ctx context.Context, c client.Client, metricsLabel map[string]string) error {
 	listOpts := []client.ListOption{
 		client.MatchingLabels(metricsLabel),

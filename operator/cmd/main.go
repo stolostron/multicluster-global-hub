@@ -34,11 +34,13 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"github.com/stolostron/multicluster-global-hub/operator/pkg/config"
 	"github.com/stolostron/multicluster-global-hub/operator/pkg/controllers"
+	operatormetrics "github.com/stolostron/multicluster-global-hub/operator/pkg/metrics"
 	globalhubwebhook "github.com/stolostron/multicluster-global-hub/operator/pkg/webhook"
 	"github.com/stolostron/multicluster-global-hub/pkg/logger"
 	"github.com/stolostron/multicluster-global-hub/pkg/utils"
@@ -102,6 +104,13 @@ func doMain(ctx context.Context, cfg *rest.Config) error {
 		return fmt.Errorf("unable to create meta controller: %w", err)
 	}
 
+	// "0" disables the metrics server, so there is nothing to scrape
+	if operatorConfig.MetricsAddress != "0" {
+		if err := operatormetrics.AddServiceMonitorController(mgr, operatorConfig.PodNamespace); err != nil {
+			return fmt.Errorf("unable to create the operator servicemonitor controller: %w", err)
+		}
+	}
+
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return fmt.Errorf("unable to set up health check: %w", err)
 	}
@@ -128,8 +137,8 @@ func parseFlags() *config.OperatorConfig {
 		PodNamespace: utils.GetDefaultNamespace(),
 	}
 
-	pflag.StringVar(&config.MetricsAddress, "metrics-bind-address", ":8080",
-		"The address the metric endpoint binds to.")
+	pflag.StringVar(&config.MetricsAddress, "metrics-bind-address", ":8443",
+		"The address the HTTPS metric endpoint binds to.")
 	pflag.StringVar(&config.ProbeAddress, "health-probe-bind-address", ":8081",
 		"The address the probe endpoint binds to.")
 	pflag.BoolVar(&config.LeaderElection, "leader-election", false,
@@ -182,16 +191,14 @@ func getManager(restConfig *rest.Config, operatorConfig *config.OperatorConfig) 
 		return nil, err
 	}
 	if profileType != "" {
-		setupLog.Info("Configuring webhook server TLS from cluster APIServer profile", "profileType", profileType)
+		setupLog.Infow("Configuring webhook and metrics server TLS from cluster APIServer profile", "profileType", profileType)
 	} else {
-		setupLog.Info("Using TLS 1.3 for webhook server (cluster APIServer profile unavailable)")
+		setupLog.Info("Using TLS 1.3 for webhook and metrics server (cluster APIServer profile unavailable)")
 	}
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Scheme: config.GetRuntimeScheme(),
-		Metrics: metricsserver.Options{
-			BindAddress: operatorConfig.MetricsAddress,
-		},
+		Scheme:  config.GetRuntimeScheme(),
+		Metrics: metricsServerOptions(operatorConfig.MetricsAddress, tlsConfigFunc),
 		WebhookServer: &webhook.DefaultServer{
 			Options: webhook.Options{
 				Port:    webhookPort,
@@ -209,4 +216,13 @@ func getManager(restConfig *rest.Config, operatorConfig *config.OperatorConfig) 
 	})
 
 	return mgr, err
+}
+
+// metricsServerOptions serves the metrics over HTTPS to authenticated and authorized callers only. The serving
+// certificate is loaded from the default directory /tmp/k8s-metrics-server/serving-certs, a self-signed one is
+// used if it isn't mounted, e.g. running locally.
+func metricsServerOptions(bindAddress string, tlsConfigFunc func(*tls.Config)) metricsserver.Options {
+	options := utils.NewSecureMetricsServerOptions(bindAddress, tlsConfigFunc)
+	options.FilterProvider = filters.WithAuthenticationAndAuthorization
+	return options
 }
