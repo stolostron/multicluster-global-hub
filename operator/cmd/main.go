@@ -104,6 +104,10 @@ func doMain(ctx context.Context, cfg *rest.Config) error {
 		return fmt.Errorf("unable to create meta controller: %w", err)
 	}
 
+	if err := operatormetrics.AddHealthMetricsCollector(mgr); err != nil {
+		return fmt.Errorf("unable to add the health metrics collector: %w", err)
+	}
+
 	// "0" disables the metrics server, so there is nothing to scrape
 	if operatorConfig.MetricsAddress != "0" {
 		if err := operatormetrics.AddServiceMonitorController(mgr, operatorConfig.PodNamespace); err != nil {

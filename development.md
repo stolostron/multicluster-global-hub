@@ -63,9 +63,18 @@ Currently we do not produce events.
 
 ### Metrics
 
-The operator serves the controller-runtime metrics over HTTPS on `:8443/metrics`. Callers need a bearer token that is allowed to `get` the non-resource URL `/metrics`.
+The operator serves metrics over HTTPS on `:8443/metrics`. Callers need a bearer token that is allowed to `get` the non-resource URL `/metrics`. Besides the controller-runtime metrics, the leader publishes the health of the `MulticlusterGlobalHub` (MGH), as long as there is exactly one instance:
 
-On OpenShift, the platform Prometheus scrapes the endpoint (skipped if the `ServiceMonitor` CRD is missing when the operator starts):
+| Gauge | Description |
+| --- | --- |
+| `multicluster_global_hub_ready` | 1 if the phase is `Running` and the `Ready` condition is `True`, otherwise 0. |
+| `multicluster_global_hub_phase{phase}` | 1 for the current phase, 0 for the others. An unrecognized phase is reported as `Unknown`. |
+| `multicluster_global_hub_status_condition{condition,status}` | 1 for the current status (`true`, `false` or `unknown`) of the condition, 0 for the others. |
+| `multicluster_global_hub_component_status_condition{component,condition,status}` | The same for the condition of each component. |
+
+They describe the MGH in the operator namespace; instances in other namespaces are ignored.
+
+On OpenShift, the platform Prometheus scrapes the endpoint, whether or not an MGH exists (skipped if the `ServiceMonitor` CRD is missing when the operator starts):
 
 - The operator creates a `ServiceMonitor` for its metrics Service and labels its namespace with `openshift.io/cluster-monitoring=true`. It repairs both when they are changed or removed. The Service owns the `ServiceMonitor`, so uninstalling the operator removes it.
 - The operator doesn't grant Prometheus any permissions. It relies on the platform's own RBAC to discover the Service, its endpoints and pods, and to `get` `/metrics`.

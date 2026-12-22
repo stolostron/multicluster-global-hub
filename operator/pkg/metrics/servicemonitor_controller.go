@@ -33,10 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/stolostron/multicluster-global-hub/operator/pkg/utils"
-	"github.com/stolostron/multicluster-global-hub/pkg/logger"
 )
-
-var log = logger.DefaultZapLogger()
 
 const (
 	operatorName       = "multicluster-global-hub-operator"
