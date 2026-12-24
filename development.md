@@ -74,7 +74,12 @@ The operator serves metrics over HTTPS on `:8443/metrics`. Callers need a bearer
 
 They describe the MGH in the operator namespace; instances in other namespaces are ignored.
 
-On OpenShift, the platform Prometheus scrapes the endpoint, whether or not an MGH exists (skipped if the `ServiceMonitor` CRD is missing when the operator starts):
+Only these conditions and components are exposed, and only if they are present in the MGH status. Adding one adds metric series, so review the cardinality and update the tests and this list first:
+
+- Conditions: `Ready`, `Database`, `ACMResourceReady`, `BackupLabelAdded`.
+- Components, only with the condition `Available`: `kafka`, `multicluster-global-hub-postgresql`, `multicluster-global-hub-manager`, `multicluster-global-hub-grafana`, `inventory-api`.
+
+On OpenShift, the platform Prometheus scrapes the endpoint, whether or not an MGH exists (if the `ServiceMonitor` CRD is missing, the operator keeps checking for it):
 
 - The operator creates a `ServiceMonitor` for its metrics Service and labels its namespace with `openshift.io/cluster-monitoring=true`. It repairs both when they are changed or removed. The Service owns the `ServiceMonitor`, so uninstalling the operator removes it.
 - The operator doesn't grant Prometheus any permissions. It relies on the platform's own RBAC to discover the Service, its endpoints and pods, and to `get` `/metrics`.

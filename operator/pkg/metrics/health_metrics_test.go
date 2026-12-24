@@ -81,18 +81,23 @@ multicluster_global_hub_ready 0
 `,
 		},
 		{
-			name: "healthy with component",
+			name: "healthy, unlisted components and conditions ignored",
 			mghs: []v1alpha4.MulticlusterGlobalHub{mgh("mgh", v1alpha4.MulticlusterGlobalHubStatus{
-				Phase:      v1alpha4.GlobalHubRunning,
-				Conditions: []metav1.Condition{ready(metav1.ConditionTrue)},
+				Phase: v1alpha4.GlobalHubRunning,
+				Conditions: []metav1.Condition{
+					ready(metav1.ConditionTrue),
+					{Type: "Degraded", Status: metav1.ConditionTrue},
+				},
 				Components: map[string]v1alpha4.StatusCondition{
-					"manager": {Type: "Available", Status: metav1.ConditionFalse},
+					config.COMPONENTS_MANAGER_NAME: {Type: "Available", Status: metav1.ConditionFalse},
+					config.COMPONENTS_KAFKA_NAME:   {Type: "Degraded", Status: metav1.ConditionTrue},
+					"other":                        {Type: "Available", Status: metav1.ConditionTrue},
 				},
 			})},
 			want: `
-multicluster_global_hub_component_status_condition{component="manager",condition="Available",status="false"} 1
-multicluster_global_hub_component_status_condition{component="manager",condition="Available",status="true"} 0
-multicluster_global_hub_component_status_condition{component="manager",condition="Available",status="unknown"} 0
+multicluster_global_hub_component_status_condition{component="multicluster-global-hub-manager",condition="Available",status="false"} 1
+multicluster_global_hub_component_status_condition{component="multicluster-global-hub-manager",condition="Available",status="true"} 0
+multicluster_global_hub_component_status_condition{component="multicluster-global-hub-manager",condition="Available",status="unknown"} 0
 multicluster_global_hub_phase{phase="Error"} 0
 multicluster_global_hub_phase{phase="Progressing"} 0
 multicluster_global_hub_phase{phase="Running"} 1

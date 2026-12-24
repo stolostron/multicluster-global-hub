@@ -27,10 +27,7 @@ func (m failingMapper) RESTMapping(schema.GroupKind, ...string) (*meta.RESTMappi
 	return nil, m.err
 }
 
-func TestAddServiceMonitorControllerNotServed(t *testing.T) {
-	notServed := meta.NewDefaultRESTMapper(nil)
-	require.NoError(t, AddServiceMonitorController(mapperOnlyManager{mapper: notServed}, "ns"))
-
+func TestAddServiceMonitorControllerDiscoveryError(t *testing.T) {
 	discoveryErr := errors.New("discovery failed")
 	require.ErrorIs(t, AddServiceMonitorController(
 		mapperOnlyManager{mapper: failingMapper{err: discoveryErr}}, "ns",

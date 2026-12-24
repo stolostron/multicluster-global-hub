@@ -25,7 +25,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/sets"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -65,6 +64,22 @@ var (
 		string(v1alpha4.GlobalHubError),
 	}
 	knownStatuses = []string{"true", "false", "unknown"}
+
+	// Conditions and components that aren't listed are not exposed. Adding one adds metric series, so it
+	// needs a cardinality review and an update of development.md.
+	exposedConditions = []string{
+		config.CONDITION_TYPE_GLOBALHUB_READY,
+		config.CONDITION_TYPE_DATABASE,
+		config.CONDITION_TYPE_ACM_RESOURCE_READY,
+		config.CONDITION_TYPE_BACKUP,
+	}
+	exposedComponents = []string{
+		config.COMPONENTS_KAFKA_NAME,
+		config.COMPONENTS_POSTGRES_NAME,
+		config.COMPONENTS_MANAGER_NAME,
+		config.COMPONENTS_GRAFANA_NAME,
+		config.COMPONENTS_INVENTORY_API_NAME,
+	}
 )
 
 // healthCollector reports the health of the MulticlusterGlobalHub from its cached status on each scrape.
@@ -114,17 +129,15 @@ func (c *healthCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(phaseDesc, prometheus.GaugeValue, 1, "Unknown")
 	}
 
-	// The CRD doesn't enforce unique condition types, and a duplicate series fails the whole scrape.
-	seen := sets.New[string]()
-	for _, cond := range status.Conditions {
-		if seen.Has(cond.Type) {
-			continue
+	for _, condType := range exposedConditions {
+		if cond := meta.FindStatusCondition(status.Conditions, condType); cond != nil {
+			collectStates(ch, conditionDesc, knownStatuses, statusLabel(cond.Status), condType)
 		}
-		seen.Insert(cond.Type)
-		collectStates(ch, conditionDesc, knownStatuses, statusLabel(cond.Status), cond.Type)
 	}
-	for name, cond := range status.Components {
-		collectStates(ch, componentConditionDesc, knownStatuses, statusLabel(cond.Status), name, cond.Type)
+	for _, name := range exposedComponents {
+		if cond, ok := status.Components[name]; ok && cond.Type == config.COMPONENTS_AVAILABLE {
+			collectStates(ch, componentConditionDesc, knownStatuses, statusLabel(cond.Status), name, cond.Type)
+		}
 	}
 }
 

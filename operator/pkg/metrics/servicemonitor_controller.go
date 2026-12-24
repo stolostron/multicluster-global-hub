@@ -19,17 +19,20 @@ package metrics
 import (
 	"context"
 	"fmt"
+	"time"
 
 	promv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/stolostron/multicluster-global-hub/operator/pkg/utils"
@@ -39,6 +42,8 @@ const (
 	operatorName       = "multicluster-global-hub-operator"
 	metricsServiceName = operatorName + "-metrics-service"
 	serviceMonitorName = operatorName + "-metrics-monitor"
+
+	serviceMonitorRetryInterval = 10 * time.Second
 )
 
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch
@@ -52,18 +57,48 @@ type serviceMonitorReconciler struct {
 
 // AddServiceMonitorController reconciles the operator ServiceMonitor and the monitoring label of the
 // operator namespace. It is triggered by the metrics Service, so it doesn't depend on a MulticlusterGlobalHub.
-// It does nothing if the ServiceMonitor kind isn't served, because watching it would stop the manager.
+// If the ServiceMonitor kind isn't served, watching it would stop the manager, so the controller is only
+// started once the kind is served.
 func AddServiceMonitorController(mgr ctrl.Manager, namespace string) error {
-	gvk := promv1.SchemeGroupVersion.WithKind(promv1.ServiceMonitorsKind)
-	_, err := mgr.GetRESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version)
-	if meta.IsNoMatchError(err) {
-		log.Warnf("%s is not served, so the operator metrics won't be scraped; restart the operator to retry", gvk)
-		return nil
-	}
+	served, err := serviceMonitorServed(mgr.GetRESTMapper())
 	if err != nil {
-		return fmt.Errorf("failed to check whether %s is served: %w", gvk, err)
+		return err
+	}
+	if served {
+		return setupServiceMonitorController(mgr, namespace)
 	}
 
+	log.Warnf("ServiceMonitor is not served, so the operator metrics won't be scraped; checking again every %s",
+		serviceMonitorRetryInterval)
+	return mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		err := wait.PollUntilContextCancel(ctx, serviceMonitorRetryInterval, false, func(context.Context) (bool, error) {
+			served, err := serviceMonitorServed(mgr.GetRESTMapper())
+			if err != nil {
+				log.Warnf("%v; retrying", err)
+			}
+			return served, nil
+		})
+		if err != nil {
+			return nil // the manager is stopping
+		}
+		log.Info("ServiceMonitor is served now, starting the operator servicemonitor controller")
+		return setupServiceMonitorController(mgr, namespace)
+	}))
+}
+
+func serviceMonitorServed(mapper meta.RESTMapper) (bool, error) {
+	gvk := promv1.SchemeGroupVersion.WithKind(promv1.ServiceMonitorsKind)
+	_, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	if meta.IsNoMatchError(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to check whether %s is served: %w", gvk, err)
+	}
+	return true, nil
+}
+
+func setupServiceMonitorController(mgr ctrl.Manager, namespace string) error {
 	service := types.NamespacedName{Namespace: namespace, Name: metricsServiceName}
 	enqueueService := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []ctrl.Request {
 		return []ctrl.Request{{NamespacedName: service}}
