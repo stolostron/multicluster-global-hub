@@ -4,14 +4,14 @@ metadata:
   creationTimestamp: null
   name: multicluster-global-hub-operator-aggregated-clusterrole
 rules:
-# for oauth-proxy
+# Delegated authentication for operator metrics and operand proxies.
 - apiGroups:
   - authentication.k8s.io
   resources:
   - tokenreviews
   verbs:
   - create
-# for oauth-proxy
+# Delegated authorization for operator metrics and operand proxies.
 - apiGroups:
   - authorization.k8s.io
   resources:
