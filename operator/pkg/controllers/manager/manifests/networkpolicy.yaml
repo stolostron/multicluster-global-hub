@@ -43,6 +43,12 @@ spec:
     - podSelector:
         matchLabels:
           name: {{.StorageLabel}}
+    {{- if .CrunchyClusterName }}
+    # Crunchy Postgres installed by the operator
+    - podSelector:
+        matchLabels:
+          postgres-operator.crunchydata.com/cluster: {{.CrunchyClusterName}}
+    {{- end }}
     ports:
     - protocol: TCP
       port: 5432
