@@ -711,6 +711,8 @@ func TestIsWatchedCrunchyNetworkPolicy(t *testing.T) {
 // so Reconcile stops at the in-memory discovery transport after the gate has run. The policy
 // creation itself is covered by the integration test.
 func TestReconcileCrunchyGate(t *testing.T) {
+	// the singleton lookup is scoped to the operator's own namespace
+	t.Setenv("POD_NAMESPACE", "gh")
 	ctx := context.Background()
 	scheme := volsyncTestScheme(t)
 	require.NoError(t, corev1.AddToScheme(scheme))
