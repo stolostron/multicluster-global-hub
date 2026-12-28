@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	kafka_confluent "github.com/cloudevents/sdk-go/protocol/kafka_confluent/v2"
@@ -223,12 +224,11 @@ func (c *GenericConsumer) receive(client cloudevents.Client, ctx context.Context
 		}
 	}
 	// each time the consumer starts, it will only log the first message
-	receivedMessage := false
+	var receivedMessage atomic.Bool
 	err := client.StartReceiver(receiveContext, func(ctx context.Context, event cloudevents.Event) ceprotocol.Result {
 		log.Debugw("received message", "event.Source", event.Source(), "event.Type", enum.ShortenEventType(event.Type()))
 
-		if !receivedMessage {
-			receivedMessage = true
+		if receivedMessage.CompareAndSwap(false, true) {
 			log.Infow("received message", "topic", event.Extensions()[kafka_confluent.KafkaTopicKey],
 				"partition", event.Extensions()[kafka_confluent.KafkaPartitionKey],
 				"offset", event.Extensions()[kafka_confluent.KafkaOffsetKey])
@@ -251,7 +251,6 @@ func (c *GenericConsumer) receive(client cloudevents.Client, ctx context.Context
 	if err != nil {
 		return fmt.Errorf("consumer receiver stopped with error: %w", err)
 	}
-	receivedMessage = false
 	return nil
 }
 

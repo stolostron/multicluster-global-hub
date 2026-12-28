@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net"
 
 	routev1 "github.com/openshift/api/route/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -89,7 +90,7 @@ func getInventoryCredential(c client.Client) (*transport.RestfulConfig, error) {
 	}
 
 	// host
-	inventoryCredential.Host = fmt.Sprintf("https://%s:443", inventoryRoute.Spec.Host)
+	inventoryCredential.Host = "https://" + net.JoinHostPort(inventoryRoute.Spec.Host, "443")
 
 	return inventoryCredential, nil
 }

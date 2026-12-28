@@ -2,6 +2,7 @@ package spec
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,12 +78,16 @@ func (m *mockConsumer) ConfigChan() chan *transport.TransportInternalConfig {
 }
 
 type recordingSyncer struct {
-	called int
+	called atomic.Int32
 }
 
 func (s *recordingSyncer) Sync(context.Context, *cloudevents.Event) error {
-	s.called++
+	s.called.Add(1)
 	return nil
+}
+
+func (s *recordingSyncer) count() int {
+	return int(s.called.Load())
 }
 
 func TestIsEventExpired_InvalidFormat(t *testing.T) {
@@ -102,7 +107,7 @@ func TestDispatch_DropsMissingSubject(t *testing.T) {
 			}(),
 		},
 	})
-	assert.Equal(t, 0, recorder.called)
+	assert.Equal(t, 0, recorder.count())
 }
 
 func TestDispatch_AllowsPrefixedGlobalHubStandbySubject(t *testing.T) {
@@ -114,7 +119,7 @@ func TestDispatch_AllowsPrefixedGlobalHubStandbySubject(t *testing.T) {
 			}(),
 		},
 	})
-	assert.Equal(t, 1, recorder.called,
+	assert.Equal(t, 1, recorder.count(),
 		"prefixed global-hub standby subjects must be delivered to the syncer")
 }
 
@@ -127,7 +132,7 @@ func TestDispatch_DropsSubjectMismatch(t *testing.T) {
 			}(),
 		},
 	})
-	assert.Equal(t, 0, recorder.called)
+	assert.Equal(t, 0, recorder.count())
 }
 
 func TestDispatch_AllowsBroadcastSubject(t *testing.T) {
@@ -139,7 +144,7 @@ func TestDispatch_AllowsBroadcastSubject(t *testing.T) {
 			}(),
 		},
 	})
-	assert.Equal(t, 1, recorder.called)
+	assert.Equal(t, 1, recorder.count())
 }
 
 func TestDispatch_DropsExpiredEvent(t *testing.T) {
@@ -153,7 +158,7 @@ func TestDispatch_DropsExpiredEvent(t *testing.T) {
 			}(),
 		},
 	})
-	assert.Equal(t, 0, recorder.called)
+	assert.Equal(t, 0, recorder.count())
 }
 
 func TestDispatch_UsesTypeSpecificSyncer(t *testing.T) {
@@ -181,7 +186,7 @@ func TestDispatch_UsesTypeSpecificSyncer(t *testing.T) {
 	eventChan <- &evt
 
 	assert.Eventually(t, func() bool {
-		return typedRecorder.called == 1 && genericRecorder.called == 0
+		return typedRecorder.count() == 1 && genericRecorder.count() == 0
 	}, time.Second, 10*time.Millisecond)
 }
 
@@ -214,7 +219,7 @@ func runDispatchScenario(t *testing.T, scenario dispatchScenario) *recordingSync
 	}
 
 	assert.Eventually(t, func() bool {
-		return recorder.called == countTrustedEvents(scenario.events)
+		return recorder.count() == countTrustedEvents(scenario.events)
 	}, time.Second, 10*time.Millisecond)
 	return recorder
 }
@@ -287,7 +292,7 @@ func TestDispatch_AllowsRegisteredMigrationDeploying(t *testing.T) {
 	eventChan <- &spoofed
 
 	assert.Eventually(t, func() bool {
-		return recorder.called == 1
+		return recorder.count() == 1
 	}, time.Second, 10*time.Millisecond, "expected only registered migration source to reach syncer")
 }
 
@@ -317,6 +322,6 @@ func TestDispatch_SourceValidation(t *testing.T) {
 	eventChan <- &spoofed
 
 	assert.Eventually(t, func() bool {
-		return recorder.called == 1
+		return recorder.count() == 1
 	}, time.Second, 10*time.Millisecond, "expected only trusted manager event to reach syncer")
 }
