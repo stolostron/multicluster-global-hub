@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"time"
 
 	spicedbv1alpha1 "github.com/authzed/spicedb-operator/pkg/apis/authzed/v1alpha1"
@@ -192,11 +194,10 @@ func (r *spiceDBClusterReconciler) reconcileStorageSecret(ctx context.Context,
 	// Other methods have not been validated. GH itself uses `required-ca`,
 	// so we might need to update both to support `verify-full`.
 	pgURI := fmt.Sprintf(
-		"postgres://%s:%s@%s:%d/%s?sslmode=%s",
+		"postgres://%s:%s@%s/%s?sslmode=%s",
 		url.QueryEscape(pgConfig.User),
 		url.QueryEscape(pgConfig.Password),
-		pgConfig.Host,
-		pgConfig.Port,
+		net.JoinHostPort(pgConfig.Host, strconv.FormatUint(uint64(pgConfig.Port), 10)),
 		InventoryDatabaseName,
 		"disable",
 	)

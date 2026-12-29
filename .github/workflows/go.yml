@@ -6,10 +6,27 @@ on:
     branches:
       - main
       - release-*
+    paths-ignore:
+      - '.tekton/**'
+      - 'doc/**'
+      - '**.md'
+      - 'rpms.lock.yaml'
   push:
     branches:
       - main
       - release-*
+    paths-ignore:
+      - '.tekton/**'
+      - 'doc/**'
+      - '**.md'
+      - 'rpms.lock.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   format:
@@ -18,15 +35,38 @@ jobs:
     steps:
       - name: checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: '1.26'
+          go-version-file: go.mod
+          cache: true
 
       - name: Setup format tools
         run: go install tool
 
+<<<<<<< HEAD
+=======
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: v2.7.2
+          install-mode: goinstall
+          only-new-issues: true
+
+      - name: Verify Go modules
+        run: |
+          go mod tidy
+          go mod verify
+          git diff --exit-code go.mod go.sum
+
+      - name: Verify DeepCopy codegen
+        run: make -C operator generate
+
+>>>>>>> 940ddf18 (ACM-52030: add core CI checks (golangci-lint, race tests, deepcopy, go mod) (#3041))
       - name: format
         run: make strict-fmt
   verify-bundle:

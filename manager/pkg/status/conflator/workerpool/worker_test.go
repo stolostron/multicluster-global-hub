@@ -3,6 +3,7 @@ package workerpool
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,7 +18,7 @@ import (
 
 // Mock implementations for testing
 type mockConflationMetadata struct {
-	processed         bool
+	processed         atomic.Bool
 	version           *version.Version
 	dependencyVersion *version.Version
 	eventType         string
@@ -25,15 +26,15 @@ type mockConflationMetadata struct {
 }
 
 func (m *mockConflationMetadata) MarkAsProcessed() {
-	m.processed = true
+	m.processed.Store(true)
 }
 
 func (m *mockConflationMetadata) Processed() bool {
-	return m.processed
+	return m.processed.Load()
 }
 
 func (m *mockConflationMetadata) MarkAsUnprocessed() {
-	m.processed = false
+	m.processed.Store(false)
 }
 
 func (m *mockConflationMetadata) Version() *version.Version {
