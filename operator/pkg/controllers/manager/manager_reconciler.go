@@ -333,6 +333,7 @@ func (r *ManagerReconciler) Reconcile(ctx context.Context,
 			WithACM:                   config.IsACMResourceReady(),
 			TransportFailureThreshold: r.operatorConfig.TransportFailureThreshold,
 			StorageLabel:              config.COMPONENTS_POSTGRES_NAME,
+			CrunchyClusterName:        config.PostgresName,
 			KafkaCluster:              "kafka",
 		}, nil
 	})
@@ -501,5 +502,6 @@ type ManagerVariables struct {
 	WithACM                   bool
 	TransportFailureThreshold int
 	StorageLabel              string
+	CrunchyClusterName        string
 	KafkaCluster              string
 }

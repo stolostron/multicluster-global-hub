@@ -34,6 +34,7 @@ var log = logger.DefaultZapLogger()
 type BaselineManifestValues struct {
 	Namespace             string
 	PostgresName          string
+	CrunchyClusterName    string
 	APIServerCIDRs        []string
 	BYOPostgres           bool
 	ExternalPostgresCIDRs []string
