@@ -63,7 +63,28 @@ Currently we do not produce events.
 
 ### Metrics
 
-Currently we do not publish any metrics.
+The operator serves metrics over HTTPS on `:8443/metrics`. Callers need a bearer token that is allowed to `get` the non-resource URL `/metrics`. Besides the controller-runtime metrics, the leader publishes the health of the `MulticlusterGlobalHub` (MGH), as long as there is exactly one instance:
+
+| Gauge | Description |
+| --- | --- |
+| `multicluster_global_hub_ready` | 1 if the phase is `Running` and the `Ready` condition is `True`, otherwise 0. |
+| `multicluster_global_hub_phase{phase}` | 1 for the current phase, 0 for the others. An unrecognized phase is reported as `Unknown`. |
+| `multicluster_global_hub_status_condition{condition,status}` | 1 for the current status (`true`, `false` or `unknown`) of the condition, 0 for the others. |
+| `multicluster_global_hub_component_status_condition{component,condition,status}` | The same for the condition of each component. |
+
+They describe the MGH in the operator namespace; instances in other namespaces are ignored.
+
+Only these conditions and components are exposed, and only if they are present in the MGH status. Adding one adds metric series, so review the cardinality and update the tests and this list first:
+
+- Conditions: `Ready`, `Database`, `ACMResourceReady`, `BackupLabelAdded`.
+- Components, only with the condition `Available`: `kafka`, `multicluster-global-hub-postgresql`, `multicluster-global-hub-manager`, `multicluster-global-hub-grafana`, `inventory-api`.
+
+On OpenShift, the platform Prometheus scrapes the endpoint, whether or not an MGH exists (if the `ServiceMonitor` CRD is missing, the operator keeps checking for it):
+
+- The operator creates a `ServiceMonitor` for its metrics Service and labels its namespace with `openshift.io/cluster-monitoring=true`. It repairs both when they are changed or removed. The Service owns the `ServiceMonitor`, so uninstalling the operator removes it.
+- The operator doesn't grant Prometheus any permissions. It relies on the platform's own RBAC to discover the Service, its endpoints and pods, and to `get` `/metrics`.
+
+When the operator runs locally (`make -C operator run`), there is no mounted serving certificate and the endpoint uses a self-signed one.
 
 ### Health/ready checks
 

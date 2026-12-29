@@ -1341,6 +1341,9 @@ spec:
                   periodSeconds: 20
                 name: multicluster-global-hub-operator
                 ports:
+                - containerPort: 8443
+                  name: https
+                  protocol: TCP
                 - containerPort: 9443
                   name: webhook-server
                   protocol: TCP
@@ -1357,6 +1360,9 @@ spec:
                 securityContext:
                   allowPrivilegeEscalation: false
                 volumeMounts:
+                - mountPath: /tmp/k8s-metrics-server/serving-certs
+                  name: metrics-certs
+                  readOnly: true
                 - mountPath: /tmp/k8s-webhook-server/serving-certs
                   name: webhook-certs
                   readOnly: true
@@ -1365,6 +1371,15 @@ spec:
               serviceAccountName: multicluster-global-hub-operator
               terminationGracePeriodSeconds: 10
               volumes:
+              - name: metrics-certs
+                secret:
+                  defaultMode: 420
+                  items:
+                  - key: tls.crt
+                    path: tls.crt
+                  - key: tls.key
+                    path: tls.key
+                  secretName: multicluster-global-hub-operator-metrics-certs
               - name: webhook-certs
                 secret:
                   defaultMode: 420

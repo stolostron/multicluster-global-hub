@@ -17,3 +17,4 @@ images:
   newTag: latest
 patches:
 - path: manager_webhook_patch.yaml
+- path: manager_metrics_patch.yaml

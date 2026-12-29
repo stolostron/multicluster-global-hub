@@ -19,6 +19,7 @@ package utils
 import (
 	"context"
 	"fmt"
+	"maps"
 	"testing"
 	"time"
 
@@ -31,7 +32,9 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	addonapiv1alpha1 "open-cluster-management.io/api/addon/v1alpha1"
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/stolostron/multicluster-global-hub/operator/api/operator/shared"
 	"github.com/stolostron/multicluster-global-hub/operator/api/operator/v1alpha4"
@@ -479,6 +482,39 @@ func TestAnnotateManagedHubCluster(t *testing.T) {
 	}
 	if len(mc.Annotations) != 0 {
 		t.Error("Should not have annotation added")
+	}
+}
+
+func TestEnsureClusterMonitoringLabel(t *testing.T) {
+	ctx := context.Background()
+	const name = "test-ns"
+	want := map[string]string{"kept": "yes", constants.ClusterMonitoringLabelKey: constants.ClusterMonitoringLabelVal}
+
+	updates := 0
+	c := fake.NewClientBuilder().WithScheme(scheme.Scheme).
+		WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"kept": "yes"}}}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				updates++
+				return c.Update(ctx, obj, opts...)
+			},
+		}).Build()
+
+	// the second call has nothing to change
+	for range 2 {
+		if err := EnsureClusterMonitoringLabel(ctx, c, name); err != nil {
+			t.Fatalf("failed to ensure the label: %v", err)
+		}
+	}
+	namespace := &corev1.Namespace{}
+	if err := c.Get(ctx, types.NamespacedName{Name: name}, namespace); err != nil {
+		t.Fatalf("failed to get the namespace: %v", err)
+	}
+	if !maps.Equal(namespace.Labels, want) {
+		t.Errorf("expected labels %v, got %v", want, namespace.Labels)
+	}
+	if updates != 1 {
+		t.Errorf("expected 1 update, got %d", updates)
 	}
 }
 

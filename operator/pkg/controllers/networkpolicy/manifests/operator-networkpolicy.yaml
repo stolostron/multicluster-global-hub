@@ -21,6 +21,14 @@ spec:
   - ports:
     - protocol: TCP
       port: 9443
+  # Allow metrics scraping from OpenShift platform Prometheus
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: openshift-monitoring
+    ports:
+    - protocol: TCP
+      port: 8443
   egress:
   # Allow DNS resolution
   - to:

@@ -22,14 +22,11 @@ resources:
 # [CERTMANAGER] To enable cert-manager, uncomment all sections with 'CERTMANAGER'. 'WEBHOOK' components are required.
 #- ../certmanager
 # [PROMETHEUS] To enable prometheus monitor, uncomment all sections with 'PROMETHEUS'.
+# The operator metrics ServiceMonitor is reconciled at runtime by the operator in its own
+# namespace (see operator/pkg/metrics), so its TLS server name matches the install namespace.
 #- ../prometheus
 
 patchesStrategicMerge:
-# Protect the /metrics endpoint by putting it behind auth.
-# If you want your multicluster-global-hub-operator to expose the /metrics
-# endpoint w/o any authn/z, please comment the following line.
-# - manager_auth_proxy_patch.yaml
-
 # Mount the controller config file for loading manager configurations
 # through a ComponentConfig type
 #- manager_config_patch.yaml
