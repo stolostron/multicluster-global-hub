@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"time"
 
 	spicedbv1alpha1 "github.com/authzed/spicedb-operator/pkg/apis/authzed/v1alpha1"
@@ -189,11 +191,10 @@ func (r *spiceDBClusterReconciler) reconcileStorageSecret(ctx context.Context,
 
 	// See authzed/spicedb-operator cockroachdb-tls-ingress example for datastore URI shape.
 	pgURI := fmt.Sprintf(
-		"postgres://%s:%s@%s:%d/%s?sslmode=%s",
+		"postgres://%s:%s@%s/%s?sslmode=%s",
 		url.QueryEscape(pgConfig.User),
 		url.QueryEscape(pgConfig.Password),
-		pgConfig.Host,
-		pgConfig.Port,
+		net.JoinHostPort(pgConfig.Host, strconv.FormatUint(uint64(pgConfig.Port), 10)),
 		InventoryDatabaseName,
 		"disable",
 	)
