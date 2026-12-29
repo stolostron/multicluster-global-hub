@@ -510,7 +510,9 @@ func DeleteResourcesWithLabels(ctx context.Context,
 				},
 				DeleteOptions: client.DeleteOptions{},
 			})
-		if err != nil && !errors.IsNotFound(err) {
+		// A kind the API server does not serve (for example
+		// ValidatingAdmissionPolicy on Kubernetes < 1.30) has nothing to prune.
+		if err != nil && !errors.IsNotFound(err) && !meta.IsNoMatchError(err) {
 			return err
 		}
 	}

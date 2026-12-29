@@ -130,6 +130,9 @@ type ManifestsConfig struct {
 	HubRole string
 	// StandbyHub is the standby hub name (only populated for active hubs)
 	StandbyHub string
+	// ValidatingAdmissionPolicySupported renders the policy that limits the agent's
+	// ManifestWork updates to klusterlet works; it needs Kubernetes 1.30 or later.
+	ValidatingAdmissionPolicySupported bool
 
 	// NetworkPolicy ipBlock CIDRs (addon agent manifests; managed-hub API/webhook use template fallback when empty)
 	APIServerCIDRs     []string

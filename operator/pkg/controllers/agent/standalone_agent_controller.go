@@ -119,6 +119,7 @@ func StartStandaloneAgentController(ctx context.Context, mgr ctrl.Manager) error
 // +kubebuilder:rbac:groups=operator.open-cluster-management.io,resources=multiclusterglobalhubagents/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=operator.open-cluster-management.io,resources=multiclusterglobalhubagents/finalizers,verbs=update
 // +kubebuilder:rbac:groups="config.openshift.io",resources=apiservers,verbs=get
+// +kubebuilder:rbac:groups="admissionregistration.k8s.io",resources=validatingadmissionpolicies;validatingadmissionpolicybindings,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="config.openshift.io",resources=infrastructures;clusterversions,verbs=get;list;watch
 // +kubebuilder:rbac:groups="policy.open-cluster-management.io",resources=policyautomations;policysets;placementbindings;policies,verbs=get;list;watch;patch;update
 // +kubebuilder:rbac:groups="cluster.open-cluster-management.io",resources=placements;managedclustersets;managedclustersetbindings,verbs=get;list;watch;patch;update
@@ -202,6 +203,7 @@ func renderAgentManifests(
 	}
 
 	mapper := restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(dc))
+	vapSupported := utils.ValidatingAdmissionPolicySupported(dc)
 
 	logLevel, err := getLogLevel(mgr.GetClient())
 	if err != nil {
@@ -227,6 +229,7 @@ func renderAgentManifests(
 			agentBurst:                agentBurst,
 			logLevel:                  logLevel,
 			npValues:                  npValues,
+			vapSupported:              vapSupported,
 		}), nil
 	})
 	if err != nil {
@@ -312,6 +315,7 @@ type standaloneAgentRenderInput struct {
 	agentBurst                int
 	logLevel                  string
 	npValues                  nputils.AgentManifestValues
+	vapSupported              bool
 }
 
 func buildStandaloneAgentManifestTemplate(in standaloneAgentRenderInput) interface{} {
@@ -340,6 +344,8 @@ func buildStandaloneAgentManifestTemplate(in standaloneAgentRenderInput) interfa
 		APIServerCIDRs            []string
 		ExternalKafkaCIDRs        []string
 		WebhookEgressCIDRs        []string
+
+		ValidatingAdmissionPolicySupported bool
 	}{
 		Image:                     config.GetImage(config.GlobalHubAgentImageKey),
 		ImagePullSecret:           in.src.imagePullSecret,
@@ -365,6 +371,8 @@ func buildStandaloneAgentManifestTemplate(in standaloneAgentRenderInput) interfa
 		APIServerCIDRs:            in.npValues.APIServerCIDRs,
 		ExternalKafkaCIDRs:        in.npValues.ExternalKafkaCIDRs,
 		WebhookEgressCIDRs:        in.npValues.WebhookEgressCIDRs,
+
+		ValidatingAdmissionPolicySupported: in.vapSupported,
 	}
 }
 
