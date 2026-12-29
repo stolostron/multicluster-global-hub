@@ -7,6 +7,7 @@ REGISTRY ?= quay.io/stolostron
 IMAGE_TAG ?= latest
 TMP_BIN ?= /tmp/cr-tests-bin
 GO_TEST ?= go test -v
+GO_TEST_RACE ?= go test -v -race -count=1
 GIT_COMMIT := $(shell git rev-parse --short HEAD)
 
 # Match operator/Makefile RELEASE_LINE; override for local 5.1 builds:
@@ -67,16 +68,16 @@ setup_envtest:
 	GOBIN=${TMP_BIN} go install sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.20
 
 unit-tests-operator: setup_envtest
-	KUBEBUILDER_ASSETS="$(shell ${TMP_BIN}/setup-envtest use --use-env -p path)" ${GO_TEST} `go list ./operator/... | grep -v test`
+	KUBEBUILDER_ASSETS="$(shell ${TMP_BIN}/setup-envtest use --use-env -p path)" ${GO_TEST_RACE} ./operator/...
 
 unit-tests-manager: setup_envtest
-	KUBEBUILDER_ASSETS="$(shell ${TMP_BIN}/setup-envtest use --use-env -p path)" ${GO_TEST} `go list ./manager/... | grep -v test`
+	KUBEBUILDER_ASSETS="$(shell ${TMP_BIN}/setup-envtest use --use-env -p path)" ${GO_TEST_RACE} ./manager/...
 
 unit-tests-agent: setup_envtest
-	KUBEBUILDER_ASSETS="$(shell ${TMP_BIN}/setup-envtest use --use-env -p path)" ${GO_TEST} `go list ./agent/... | grep -v test`
+	KUBEBUILDER_ASSETS="$(shell ${TMP_BIN}/setup-envtest use --use-env -p path)" ${GO_TEST_RACE} ./agent/...
 
 unit-tests-pkg: setup_envtest
-	KUBEBUILDER_ASSETS="$(shell ${TMP_BIN}/setup-envtest use --use-env -p path)" ${GO_TEST} `go list ./pkg/... | grep -v test`
+	KUBEBUILDER_ASSETS="$(shell ${TMP_BIN}/setup-envtest use --use-env -p path)" ${GO_TEST_RACE} ./pkg/...
 
 .PHONY: fmt				##formats the code
 fmt:

@@ -3,6 +3,7 @@ package workerpool
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/stolostron/multicluster-global-hub/pkg/database"
@@ -38,6 +39,9 @@ func (pool *DBWorkerPool) Start(ctx context.Context) error {
 	workSize := stats.MaxOpenConnections
 	if workSize < 5 {
 		workSize = 5
+	}
+	if workSize > math.MaxInt32 {
+		workSize = math.MaxInt32
 	}
 
 	// initialize workers pool
