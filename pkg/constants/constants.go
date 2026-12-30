@@ -56,6 +56,8 @@ const (
 
 	// The managedclusteraddon for Global Hub Agent
 	GHManagedClusterAddonName = "multicluster-global-hub-controller"
+	// GHHostedAddonPlacementName selects clusters whose hosted add-ons need Global Hub's deployment config.
+	GHHostedAddonPlacementName = "non-default-cluster"
 )
 
 const (

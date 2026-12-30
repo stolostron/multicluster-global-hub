@@ -6,6 +6,7 @@ package hubha
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -156,6 +157,7 @@ func TestHubHAStandbySyncer_CreateResource(t *testing.T) {
 		},
 	}
 
+	obj.SetAnnotations(map[string]string{hubHAReplicaSourceAnnotation: "incoming-hub"})
 	ctx := context.Background()
 	err := syncer.createResource(ctx, obj, "hub1")
 	if err != nil {
@@ -172,6 +174,9 @@ func TestHubHAStandbySyncer_CreateResource(t *testing.T) {
 
 	if created.GetName() != testCMName {
 		t.Errorf("Created resource name = %s, want %s", created.GetName(), testCMName)
+	}
+	if source := created.GetAnnotations()[hubHAReplicaSourceAnnotation]; source != "hub1" {
+		t.Errorf("created replica source = %q, want hub1", source)
 	}
 }
 
@@ -215,6 +220,7 @@ func TestHubHAStandbySyncer_UpdateResource(t *testing.T) {
 		},
 	}
 
+	updated.SetAnnotations(map[string]string{hubHAReplicaSourceAnnotation: "incoming-hub", "kept": "annotation"})
 	ctx := context.Background()
 	err := syncer.updateResource(ctx, updated, "hub1")
 	if err != nil {
@@ -235,6 +241,114 @@ func TestHubHAStandbySyncer_UpdateResource(t *testing.T) {
 	}
 	if data != newValue {
 		t.Errorf("Updated resource data = %s, want %s", data, newValue)
+	}
+	if annotations := result.GetAnnotations(); annotations[hubHAReplicaSourceAnnotation] != "" || annotations["kept"] != "annotation" {
+		t.Errorf("update must not adopt an unmarked object and must preserve incoming user annotations: %v", annotations)
+	}
+
+	result.SetAnnotations(map[string]string{hubHAReplicaSourceAnnotation: "replica-hub"})
+	if err := client.Update(ctx, result); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncer.updateResource(ctx, updated, "hub1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Get(ctx, types.NamespacedName{Name: testCMName, Namespace: "default"}, result); err != nil {
+		t.Fatal(err)
+	}
+	if source := result.GetAnnotations()[hubHAReplicaSourceAnnotation]; source != "replica-hub" {
+		t.Errorf("update changed replica source to %q, want replica-hub", source)
+	}
+}
+
+func TestHubHAStandbySyncer_PreservesHostedAddonPlacement(t *testing.T) {
+	t.Setenv("POD_NAMESPACE", "custom-global-hub")
+	regionalPlacement := map[string]interface{}{"name": "global", "namespace": "open-cluster-management-global-set"}
+	hostedPlacement := map[string]interface{}{
+		"name":      "non-default-cluster",
+		"namespace": "custom-global-hub",
+		"configs": []interface{}{map[string]interface{}{
+			"group": groupAddonOCM, "resource": "addondeploymentconfigs",
+			"name": "global-hub", "namespace": "custom-global-hub",
+		}},
+	}
+	incomingHostedPlacement := map[string]interface{}{"name": "non-default-cluster", "namespace": "custom-global-hub"}
+	otherPlacement := map[string]interface{}{"name": "non-default-cluster", "namespace": "regional-addons"}
+
+	newAddon := func(strategy string, placements ...interface{}) *unstructured.Unstructured {
+		installStrategy := map[string]interface{}{"type": strategy}
+		if len(placements) > 0 {
+			installStrategy["placements"] = placements
+		}
+		return &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": groupAddonOCM + "/v1beta1",
+			"kind":       "ClusterManagementAddOn",
+			"metadata":   map[string]interface{}{"name": "work-manager"},
+			"spec":       map[string]interface{}{"installStrategy": installStrategy},
+		}}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		existing *unstructured.Unstructured
+		incoming *unstructured.Unstructured
+		want     *unstructured.Unstructured
+		resync   bool
+	}{
+		{
+			name:     "update preserves hosted placement after regional default",
+			existing: newAddon("Placements", hostedPlacement),
+			incoming: newAddon("Placements", regionalPlacement),
+			want:     newAddon("Placements", regionalPlacement, hostedPlacement),
+		},
+		{
+			name:     "resync replaces same placement reference and retains precedence",
+			existing: newAddon("Placements", hostedPlacement),
+			incoming: newAddon("Placements", incomingHostedPlacement, regionalPlacement, otherPlacement),
+			want:     newAddon("Placements", regionalPlacement, otherPlacement, hostedPlacement),
+			resync:   true,
+		},
+		{
+			name:     "manual strategy keeps hosted placement without activating dormant placements",
+			existing: newAddon("Placements", hostedPlacement),
+			incoming: newAddon("Manual", regionalPlacement),
+			want:     newAddon("Placements", hostedPlacement),
+		},
+		{
+			name:     "no local placement keeps incoming strategy unchanged",
+			existing: newAddon("Placements", regionalPlacement, otherPlacement),
+			incoming: newAddon("Manual"),
+			want:     newAddon("Manual"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			cl := fake.NewClientBuilder().WithObjects(tc.existing).Build()
+			syncer := NewHubHAStandbySyncer(cl)
+			bundle := generic.NewGenericBundle[*unstructured.Unstructured]()
+			if tc.resync {
+				bundle.Resync = []*unstructured.Unstructured{tc.incoming}
+			} else {
+				bundle.Update = []*unstructured.Unstructured{tc.incoming}
+			}
+			evt := cloudevents.NewEvent()
+			evt.SetType(constants.HubHAResourcesMsgKey)
+			evt.SetSource("hub1")
+			if err := evt.SetData(cloudevents.ApplicationJSON, bundle); err != nil {
+				t.Fatal(err)
+			}
+			if err := syncer.Sync(ctx, &evt); err != nil {
+				t.Fatal(err)
+			}
+			got := &unstructured.Unstructured{}
+			got.SetGroupVersionKind(tc.existing.GroupVersionKind())
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(tc.existing), got); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Object["spec"], tc.want.Object["spec"]) {
+				t.Errorf("synced spec = %#v, want %#v", got.Object["spec"], tc.want.Object["spec"])
+			}
+		})
 	}
 }
 
@@ -271,6 +385,9 @@ func TestHubHAStandbySyncer_UpdateResource_CreateIfNotExists(t *testing.T) {
 	err = client.Get(ctx, types.NamespacedName{Name: obj.GetName(), Namespace: obj.GetNamespace()}, created)
 	if err != nil {
 		t.Errorf(errFailedToGetCreatedResource, err)
+	}
+	if source := created.GetAnnotations()[hubHAReplicaSourceAnnotation]; source != "hub1" {
+		t.Errorf("created replica source = %q, want hub1", source)
 	}
 }
 
@@ -796,14 +913,22 @@ func hubHALabeledConfigMap(name, namespace string) *unstructured.Unstructured {
 	}
 }
 
+func hubHAReplicaConfigMap(name, source string) *unstructured.Unstructured {
+	obj := hubHALabeledConfigMap(name, "default")
+	obj.SetAnnotations(map[string]string{hubHAReplicaSourceAnnotation: source})
+	return obj
+}
+
 func TestHubHAStandbySyncer_Sync_ResyncMetadata_CleansStaleResources(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("failed to add corev1 to scheme: %v", err)
 	}
 
-	keep := hubHALabeledConfigMap("keep-cm", "default")
-	stale := hubHALabeledConfigMap("stale-cm", "default")
+	keep := hubHAReplicaConfigMap("keep-cm", "hub1")
+	stale := hubHAReplicaConfigMap("stale-cm", "hub1")
+	otherSource := hubHAReplicaConfigMap("other-source-cm", "hub2")
+	unmarked := hubHALabeledConfigMap("eligible-but-unmarked-cm", "default")
 	// Unlabeled ConfigMap should not be deleted by Hub HA cleanup.
 	localOnly := &unstructured.Unstructured{
 		Object: map[string]interface{}{
@@ -819,7 +944,7 @@ func TestHubHAStandbySyncer_Sync_ResyncMetadata_CleansStaleResources(t *testing.
 
 	cl := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithObjects(keep, stale, localOnly).
+		WithObjects(keep, stale, localOnly, otherSource, unmarked).
 		Build()
 	syncer := NewHubHAStandbySyncer(cl)
 
@@ -858,11 +983,11 @@ func TestHubHAStandbySyncer_Sync_ResyncMetadata_CleansStaleResources(t *testing.
 		t.Fatalf("expected NotFound for stale-cm, got: %v", err)
 	}
 
-	localObj := &unstructured.Unstructured{}
-	localObj.SetAPIVersion("v1")
-	localObj.SetKind("ConfigMap")
-	if err := cl.Get(ctx, types.NamespacedName{Name: "local-only-cm", Namespace: "default"}, localObj); err != nil {
-		t.Fatalf("expected unlabeled local-only-cm to remain: %v", err)
+	for _, obj := range []*unstructured.Unstructured{localOnly, otherSource, unmarked} {
+		key := client.ObjectKeyFromObject(obj)
+		if err := cl.Get(ctx, key, obj); err != nil {
+			t.Errorf("expected %s to remain: %v", key, err)
+		}
 	}
 }
 
@@ -872,7 +997,7 @@ func TestHubHAStandbySyncer_Sync_ResyncMetadata_WaitsForComplete(t *testing.T) {
 		t.Fatalf("failed to add corev1 to scheme: %v", err)
 	}
 
-	stale := hubHALabeledConfigMap("stale-cm", "default")
+	stale := hubHAReplicaConfigMap("stale-cm", "hub1")
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build()
 	syncer := NewHubHAStandbySyncer(cl)
 
@@ -922,13 +1047,13 @@ func TestHubHAStandbySyncer_Sync_ResyncMetadata_WaitsForComplete(t *testing.T) {
 	}
 }
 
-func TestHubHAStandbySyncer_Sync_ResyncMetadata_EmptyInventory_DeletesAll(t *testing.T) {
+func TestHubHAStandbySyncer_Sync_ResyncMetadata_EmptyInventory_DeletesSourceReplicas(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("failed to add corev1 to scheme: %v", err)
 	}
 
-	stale := hubHALabeledConfigMap("stale-cm", "default")
+	stale := hubHAReplicaConfigMap("stale-cm", "hub1")
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build()
 	syncer := NewHubHAStandbySyncer(cl)
 
@@ -965,19 +1090,19 @@ func TestHubHAStandbySyncer_Sync_ResyncMetadata_BeginMiddleComplete(t *testing.T
 		t.Fatalf("failed to add corev1 to scheme: %v", err)
 	}
 
-	keep1 := hubHALabeledConfigMap("keep-1", "default")
-	keep2 := hubHALabeledConfigMap("keep-2", "default")
-	stale := hubHALabeledConfigMap("stale-cm", "default")
+	keep1 := hubHAReplicaConfigMap("keep-1", "hub1")
+	keep2 := hubHAReplicaConfigMap("keep-2", "hub1")
+	stale := hubHAReplicaConfigMap("stale-cm", "hub1")
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(keep1, keep2, stale).Build()
 	syncer := NewHubHAStandbySyncer(cl)
 
-	syncMeta := func(metas []generic.ObjectMetadata) {
+	syncMeta := func(source string, metas []generic.ObjectMetadata) {
 		t.Helper()
 		bundle := generic.NewGenericBundle[*unstructured.Unstructured]()
 		bundle.ResyncMetadata = metas
 		evt := cloudevents.NewEvent()
 		evt.SetType(constants.HubHAResourcesMsgKey)
-		evt.SetSource("hub1")
+		evt.SetSource(source)
 		if err := evt.SetData(cloudevents.ApplicationJSON, bundle); err != nil {
 			t.Fatalf("SetData() error = %v", err)
 		}
@@ -987,15 +1112,20 @@ func TestHubHAStandbySyncer_Sync_ResyncMetadata_BeginMiddleComplete(t *testing.T
 	}
 
 	// Begin frame with first live object.
-	syncMeta([]generic.ObjectMetadata{
+	syncMeta("hub1", []generic.ObjectMetadata{
 		{Group: "", Version: "v1", Kind: "ConfigMap", InventoryBegin: true},
 		{Namespace: "default", Name: "keep-1", Group: "", Version: "v1", Kind: "ConfigMap"},
 	})
+	// A different source's inventory for the same GVK must not reset hub1's session.
+	syncMeta("hub2", []generic.ObjectMetadata{
+		{Group: "", Version: "v1", Kind: "ConfigMap", InventoryBegin: true},
+		{Group: "", Version: "v1", Kind: "ConfigMap", Complete: true},
+	})
 	// Markerless middle frame must append, not run legacy cleanup (which would delete keep-1).
-	syncMeta([]generic.ObjectMetadata{
+	syncMeta("hub1", []generic.ObjectMetadata{
 		{Namespace: "default", Name: "keep-2", Group: "", Version: "v1", Kind: "ConfigMap"},
 	})
-	syncMeta([]generic.ObjectMetadata{
+	syncMeta("hub1", []generic.ObjectMetadata{
 		{Group: "", Version: "v1", Kind: "ConfigMap", Complete: true},
 	})
 
@@ -1026,8 +1156,8 @@ func TestHubHAStandbySyncer_Sync_ResyncMetadata_RetryAfterCleanupFailure(t *test
 		t.Fatalf("failed to add corev1 to scheme: %v", err)
 	}
 
-	keep := hubHALabeledConfigMap("keep-cm", "default")
-	stale := hubHALabeledConfigMap("stale-cm", "default")
+	keep := hubHAReplicaConfigMap("keep-cm", "hub1")
+	stale := hubHAReplicaConfigMap("stale-cm", "hub1")
 	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(keep, stale).Build()
 
 	var deleteCalls atomicInt
@@ -1093,13 +1223,47 @@ func TestHubHAStandbySyncer_Sync_ResyncMetadata_RetryAfterCleanupFailure(t *test
 	}
 }
 
+func TestHubHAStandbySyncer_StaleCleanupRechecksChangedReplica(t *testing.T) {
+	ctx := context.Background()
+	stale := hubHAReplicaConfigMap("stale-cm", "hub1")
+	base := fake.NewClientBuilder().WithObjects(stale).Build()
+	changed := false
+	cl := interceptor.NewClient(base, interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if !changed {
+				changed = true
+				current := stale.DeepCopy()
+				if err := c.Get(ctx, client.ObjectKeyFromObject(obj), current); err != nil {
+					return err
+				}
+				current.SetAnnotations(nil)
+				if err := c.Update(ctx, current); err != nil {
+					return err
+				}
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+	syncer := NewHubHAStandbySyncer(cl)
+	inventory := []generic.ObjectMetadata{{Version: "v1", Kind: "ConfigMap"}}
+	if err := syncer.cleanupStaleResources(ctx, inventory, "hub1"); err == nil {
+		t.Fatal("expected delete precondition to reject the changed resource")
+	}
+	if err := syncer.cleanupStaleResources(ctx, inventory, "hub1"); err != nil {
+		t.Fatalf("cleanup retry failed: %v", err)
+	}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(stale), stale); err != nil {
+		t.Fatalf("expected the now-unmarked object to remain: %v", err)
+	}
+}
+
 func TestHubHAStandbySyncer_Sync_ResyncMetadata_CompleteWithoutBegin_Ignored(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("failed to add corev1 to scheme: %v", err)
 	}
 
-	stale := hubHALabeledConfigMap("stale-cm", "default")
+	stale := hubHAReplicaConfigMap("stale-cm", "hub1")
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build()
 	syncer := NewHubHAStandbySyncer(cl)
 
@@ -1194,6 +1358,9 @@ func TestHubHAStandbySyncer_Sync_ResyncMetadata_PreservesGlobalHubTopologyManage
 		},
 	}
 
+	for _, obj := range []*unstructured.Unstructured{keepSpoke, staleSpoke, importedHub, otherHub, localCluster} {
+		obj.SetAnnotations(map[string]string{hubHAReplicaSourceAnnotation: "hub1"})
+	}
 	cl := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(keepSpoke, staleSpoke, importedHub, otherHub, localCluster).
@@ -1244,6 +1411,85 @@ func TestHubHAStandbySyncer_Sync_ResyncMetadata_PreservesGlobalHubTopologyManage
 	}
 	if !errors.IsNotFound(err) {
 		t.Fatalf("expected NotFound for spoke-stale, got: %v", err)
+	}
+}
+
+func TestHubHAStandbySyncer_Sync_ResyncMetadata_PreservesLocalClusterManagementAddOn(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: groupAddonOCM, Version: "v1beta1", Kind: "ClusterManagementAddOn"}
+	localAddon := &unstructured.Unstructured{}
+	localAddon.SetGroupVersionKind(gvk)
+	localAddon.SetName(constants.GHManagedClusterAddonName)
+	localAddon.SetLabels(map[string]string{constants.GlobalHubOwnerLabelKey: constants.GHOperatorOwnerLabelVal})
+	cl := fake.NewClientBuilder().WithObjects(localAddon).Build()
+	syncer := NewHubHAStandbySyncer(cl)
+
+	bundle := generic.NewGenericBundle[*unstructured.Unstructured]()
+	bundle.ResyncMetadata = []generic.ObjectMetadata{
+		{Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind, InventoryBegin: true},
+		{Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind, Complete: true},
+	}
+	evt := cloudevents.NewEvent()
+	evt.SetType(constants.HubHAResourcesMsgKey)
+	evt.SetSource("hub1")
+	if err := evt.SetData(cloudevents.ApplicationJSON, bundle); err != nil {
+		t.Fatalf("SetData() error = %v", err)
+	}
+	ctx := context.Background()
+	if err := syncer.Sync(ctx, &evt); err != nil {
+		t.Fatalf("Sync() error = %v", err)
+	}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(localAddon), localAddon); err != nil {
+		t.Fatalf("expected local Global Hub controller add-on to remain: %v", err)
+	}
+}
+
+func TestHubHAStandbySyncer_Sync_ResyncMetadata_PreservesHostedClusterSetBinding(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: groupClusterOCM, Version: "v1beta2", Kind: "ManagedClusterSetBinding"}
+	newBinding := func(namespace, name string, operatorOwned bool) *unstructured.Unstructured {
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(gvk)
+		obj.SetNamespace(namespace)
+		obj.SetName(name)
+		if operatorOwned {
+			obj.SetLabels(map[string]string{constants.GlobalHubOwnerLabelKey: constants.GHOperatorOwnerLabelVal})
+		}
+		return obj
+	}
+
+	// Use a non-default installation namespace: the operator renders the binding in the MGH namespace.
+	hostedBinding := newBinding("custom-global-hub", "global", true)
+	staleGlobal := newBinding("regional", "global", false)
+	staleBinding := newBinding("custom-global-hub", "stale", true)
+	for _, obj := range []*unstructured.Unstructured{hostedBinding, staleGlobal, staleBinding} {
+		obj.SetAnnotations(map[string]string{hubHAReplicaSourceAnnotation: "hub1"})
+	}
+	cl := fake.NewClientBuilder().WithObjects(hostedBinding, staleGlobal, staleBinding).Build()
+	syncer := NewHubHAStandbySyncer(cl)
+
+	bundle := generic.NewGenericBundle[*unstructured.Unstructured]()
+	bundle.ResyncMetadata = []generic.ObjectMetadata{
+		{Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind, InventoryBegin: true},
+		{Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind, Complete: true},
+	}
+	evt := cloudevents.NewEvent()
+	evt.SetType(constants.HubHAResourcesMsgKey)
+	evt.SetSource("hub1")
+	if err := evt.SetData(cloudevents.ApplicationJSON, bundle); err != nil {
+		t.Fatalf("SetData() error = %v", err)
+	}
+	ctx := context.Background()
+	if err := syncer.Sync(ctx, &evt); err != nil {
+		t.Fatalf("Sync() error = %v", err)
+	}
+
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(hostedBinding), hostedBinding); err != nil {
+		t.Errorf("expected operator-owned global binding to remain: %v", err)
+	}
+	for _, obj := range []*unstructured.Unstructured{staleGlobal, staleBinding} {
+		key := client.ObjectKeyFromObject(obj)
+		if err := cl.Get(ctx, key, obj); !errors.IsNotFound(err) {
+			t.Errorf("expected stale binding %s to be deleted, got: %v", key, err)
+		}
 	}
 }
 
